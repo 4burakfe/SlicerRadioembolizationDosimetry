@@ -38,6 +38,7 @@ set(MODULE_PYTHON_RESOURCES
   Resources/Images/banner.jpg
   Resources/Images/report_banner.png
   Resources/Images/logo.png
+  Resources/Castor/handoff.json
   Resources/DoseKernels/90Y_64.10H_beta.io_processed.csv
   )
 

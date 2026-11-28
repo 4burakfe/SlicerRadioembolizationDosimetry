@@ -923,6 +923,19 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             rows.append(f"<span style='color:{color}'>{symbol}</span> {text}")
         self.environmentLabel.text = "<br>".join(rows)
 
+    # --- Castor DICOM Browser handoff ----------------------------------------------------------------------
+    # Optional: only Castor calls it (see Resources/Castor/handoff.json), after loading series for this module;
+    # nodesByRole maps the roles of handoff.json to the loaded nodes. Without Castor nothing changes here.
+    def castorHandoff(self, nodesByRole):
+        """Castor loaded images for Taranis: with an open case, their roles are suggested on Data and imaging
+        roles (roles already assigned are kept); without one, a new case is started from them (the same as New
+        case: name and ID from the images, then the suggestions)."""
+        if not self.controller.isActive:
+            self.onNewCaseClicked()
+            return
+        self.showStep(W.STEP_DATA)
+        self._autoAssign(silent=True)
+
     # -- Home actions --
 
     def onNewCaseClicked(self):

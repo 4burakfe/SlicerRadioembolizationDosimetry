@@ -1,0 +1,71 @@
+{
+  "castorHandoff": 1,
+  "program": "Taranis",
+  "logo": "../Images/logo.png",
+  "apps": [
+    {
+      "id": "taranis.dosimetry",
+      "title": "Radioembolization dosimetry",
+      "module": "Taranis",
+      "priority": 15,
+      "boost": [
+        {
+          "text": "\\bmaa\\b|y-?90|yttri|itriyum|bremss|\\bsirt\\b|\\btare\\b|radioemboli|microsphere|mikrok[uü]re|liver|karaci[gğ]er",
+          "score": 80
+        }
+      ],
+      "roles": [
+        {
+          "role": "images",
+          "required": true,
+          "multiple": true,
+          "match": [
+            {
+              "modality": [
+                "NM",
+                "PT"
+              ],
+              "kind": [
+                "spect",
+                "pet-static",
+                "spect-projections",
+                "spect-projections-gated"
+              ],
+              "text": "\\bmaa\\b|y-?90|yttri|itriyum|bremss|\\bsirt\\b|\\btare\\b|radioemboli|microsphere|mikrok[uü]re|liver|karaci[gğ]er",
+              "notText": "\\bmip\\b|screen ?(shot|capture)|secondary capture|\\breport\\b|rapor|dose ?(info|report)|protocol|scout|topogram|localizer|surview"
+            },
+            {
+              "modality": [
+                "PT"
+              ],
+              "kind": [
+                "pet-static"
+              ],
+              "notText": "\\bmip\\b|screen ?(shot|capture)|secondary capture|\\breport\\b|rapor|dose ?(info|report)|protocol|scout|topogram|localizer|surview"
+            },
+            {
+              "modality": [
+                "NM"
+              ],
+              "kind": [
+                "spect",
+                "spect-gated",
+                "spect-projections",
+                "spect-projections-gated"
+              ],
+              "notText": "\\bmip\\b|screen ?(shot|capture)|secondary capture|\\breport\\b|rapor|dose ?(info|report)|protocol|scout|topogram|localizer|surview"
+            },
+            {
+              "modality": [
+                "CT",
+                "MR"
+              ],
+              "notText": "scout|topogram|localizer|surview|\\bdose\\b|report|rapor|screen"
+            }
+          ]
+        }
+      ],
+      "handoff": "castorHandoff"
+    }
+  ]
+}

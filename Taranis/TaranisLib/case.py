@@ -224,16 +224,31 @@ class TaranisCase:
 _dicomCache = {}
 
 
-def _dicomHeader(volumeNode):
-    """pydicom dataset of the first instance of a DICOM-loaded volume (None if not from DICOM)."""
+def _sourceFile(volumeNode):
+    """DICOM file a volume was made from: its first instance when loaded from the DICOM database, otherwise the
+    raw projection file of a SPECT reconstructed on load by DICOMSpectRecon (attribute SPECTRecon.SourceFile: the
+    reconstructed volume has no DICOM.instanceUIDs). "" if neither."""
     uids = (volumeNode.GetAttribute("DICOM.instanceUIDs") or "").split()
-    if not uids or slicer.dicomDatabase is None:
-        return None
-    try:
-        fileName = slicer.dicomDatabase.fileForInstance(uids[0])
-    except Exception:
-        fileName = ""
-    if not fileName or not os.path.exists(fileName):
+    if uids and slicer.dicomDatabase is not None:
+        try:
+            fileName = slicer.dicomDatabase.fileForInstance(uids[0])
+        except Exception:
+            fileName = ""
+        if fileName and os.path.exists(fileName):
+            return fileName
+    fileName = volumeNode.GetAttribute("SPECTRecon.SourceFile") or ""
+    return fileName if fileName and os.path.exists(fileName) else ""
+
+
+# Voxel units of a DICOMSpectRecon reconstruction (attribute SPECTRecon.Units) as DICOM Units (0054,1001)
+_SPECT_RECON_UNITS = {"Bq/ml": "BQML", "SUVbw": "GML", "SUL": "GML", "counts": "CNTS"}
+
+
+def _dicomHeader(volumeNode):
+    """pydicom dataset of the first instance of a DICOM-loaded volume, or of the raw projections of a SPECT
+    reconstructed on load by DICOMSpectRecon (None if not from DICOM)."""
+    fileName = _sourceFile(volumeNode)
+    if not fileName:
         return None
     try:
         import pydicom
@@ -244,7 +259,8 @@ def _dicomHeader(volumeNode):
 
 
 def _dicomFields(volumeNode):
-    key = (volumeNode.GetID(), volumeNode.GetAttribute("DICOM.instanceUIDs") or "")
+    key = (volumeNode.GetID(), volumeNode.GetAttribute("DICOM.instanceUIDs") or "",
+           volumeNode.GetAttribute("SPECTRecon.SourceFile") or "")
     if key in _dicomCache:
         return _dicomCache[key]
     fields = {}
@@ -279,6 +295,13 @@ def _dicomFields(volumeNode):
                     fields["radionuclideHalfLife"] = float(halfLife)
         except Exception:
             pass
+        # A SPECT reconstructed on load: the header is that of its raw projections, so the units of the
+        # reconstruction come from DICOMSpectRecon (counts, or Bq/ml with its calibration)
+        reconUnits = volumeNode.GetAttribute("SPECTRecon.Units")
+        if reconUnits and not volumeNode.GetAttribute("DICOM.instanceUIDs"):
+            fields["units"] = _SPECT_RECON_UNITS.get(reconUnits, fields["units"])
+            if not fields.get("radionuclide"):
+                fields["radionuclide"] = volumeNode.GetAttribute("SPECTRecon.Isotope") or ""
     _dicomCache[key] = fields
     return fields
 
