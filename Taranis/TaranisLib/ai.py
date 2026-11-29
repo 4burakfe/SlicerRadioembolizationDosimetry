@@ -150,6 +150,13 @@ def modelFolders():
     if lsf is not None:
         moduleDir = os.path.dirname(lsf.path)
         folders += [moduleDir, os.path.join(moduleDir, "Resources", "Models")]
+    # LSFcalc folder found by file path (<extension>/Taranis/TaranisLib/ai.py -> <extension>/LSFcalc), for when the
+    # module lookup fails
+    lsfDir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "LSFcalc")
+    for folder in (lsfDir, os.path.join(lsfDir, "Resources", "Models")):
+        if os.path.isdir(folder) and not any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(folder)
+                                             for f in folders):
+            folders.append(folder)
     return folders
 
 
