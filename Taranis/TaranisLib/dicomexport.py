@@ -127,7 +127,27 @@ def _safe(text):
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in (text or "case"))[:40]
 
 
+def _addToCastor(path):
+    """Castor DICOM Browser installed and in use: the file goes into Castor (and on to a paired Pollux when set
+    there). Returns False without Castor (or when it is switched off), so the file is added as before."""
+    try:
+        import CastorDICOMBrowser
+    except ImportError:
+        return False
+    save = getattr(CastorDICOMBrowser, "saveDicomFiles", None)
+    if save is None:
+        return False
+    try:
+        return save([path], "Taranis") is not None
+    except Exception as e:
+        logging.warning(f"Taranis: Castor could not take {path} ({e}); adding it to the DICOM database")
+        return False
+
+
 def _addToDatabase(path):
+    """True (or "Castor" when Castor took it) when the file was added to a DICOM database."""
+    if _addToCastor(path):
+        return "Castor"
     try:
         if slicer.dicomDatabase is not None and slicer.dicomDatabase.isOpen:
             slicer.dicomDatabase.insert(path)
@@ -357,8 +377,11 @@ def _report(what, path, reference, added):
         lines.append(f"Filed under the patient and study of '{reference.GetName()}'.")
     else:
         lines.append("No case image was loaded from DICOM: a new study was created (patient = case name and ID).")
-    lines.append("Added to the DICOM database (DICOM browser: send it to a PACS from there)." if added
-                 else "Not added to the DICOM database.")
+    if added == "Castor":
+        lines.append("Added to Castor (sent on to Pollux when Castor is set to; send it to a PACS from Castor).")
+    else:
+        lines.append("Added to the DICOM database (DICOM browser: send it to a PACS from there)." if added
+                     else "Not added to the DICOM database.")
     slicer.util.infoDisplay("\n".join(lines), windowTitle="Saved as DICOM")
 
 
