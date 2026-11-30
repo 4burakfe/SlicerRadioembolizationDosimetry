@@ -591,6 +591,15 @@ class WorkflowController(VTKObservationMixin):
     def _onSceneEndClose(self, caller, event):
         self._sceneClosing = False
         self.update()
+        qt.QTimer.singleShot(0, self._leaveDualMonitorLayouts)   # after the modules' own close handlers
+
+    @staticmethod
+    def _leaveDualMonitorLayouts():
+        try:
+            from .views import leaveDualMonitorLayoutsAfterClose
+            leaveDualMonitorLayoutsAfterClose()
+        except Exception:
+            logging.exception("Taranis: could not close the second-screen window after the scene was closed")
 
     def _onNodeEvent(self, caller, event):
         self.scheduleUpdate()

@@ -2,6 +2,7 @@
   "castorHandoff": 1,
   "program": "Taranis",
   "logo": "../Images/logo.png",
+  "save": {"program": "Taranis", "modules": ["Taranis"], "function": "TaranisLib.dicomexport.castorSave"},
   "apps": [
     {
       "id": "taranis.dosimetry",

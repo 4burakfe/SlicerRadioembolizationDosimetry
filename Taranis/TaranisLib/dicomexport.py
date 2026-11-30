@@ -8,7 +8,8 @@
 - Dose map: RT Dose (Gy), on the frame of reference of the dosimetry image, so viewers can overlay it.
 
 Every object is written to a chosen folder and added to Slicer's DICOM database (from there it can be sent to a PACS
-with the DICOM browser). Research use only: the series descriptions say so."""
+with the DICOM browser), or to Castor when the Castor DICOM Browser is in use. Each save asks for the series name
+first, with a default such as "Taranis Scene - 30.11.26 23.04". Research use only."""
 
 import datetime
 import logging
@@ -29,6 +30,8 @@ MANUFACTURER = "Taranis (3D Slicer)"
 DOSE_SERIES_NUMBER = 901
 SEG_SERIES_NUMBER = 902
 SCENE_SERIES_NUMBER = 903
+SERIES_NAME_PROGRAM = "Taranis"            # default series names: "Taranis Scene - 30.11.26 23.04"
+SERIES_NAME_TIME_FORMAT = "%d.%m.%y %H.%M"
 
 # patient / study attributes copied from the reference image (keyword: DICOM tag)
 STUDY_TAGS = ["PatientName", "PatientID", "PatientBirthDate", "PatientSex", "StudyInstanceUID", "StudyID",
@@ -123,6 +126,33 @@ def _stamp():
     return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
+# -- Series names ----------------------------------------------------------------------------------------------
+
+def cleanSeriesName(text):
+    """A series description DICOM accepts: one line, no backslash, at most 64 characters."""
+    text = " ".join(str(text or "").replace("\\", "/").split())
+    return text[:64].rstrip()
+
+
+def defaultSeriesName(what, now=None):
+    """'Taranis Scene - 30.11.26 23.04'."""
+    now = now or datetime.datetime.now()
+    return cleanSeriesName(f"{SERIES_NAME_PROGRAM} {what} - {now.strftime(SERIES_NAME_TIME_FORMAT)}")
+
+
+def askSeriesName(title, what):
+    """The series name the user typed (the default when left empty), or None when cancelled."""
+    default = defaultSeriesName(what)
+    dialog = qt.QInputDialog(slicer.util.mainWindow())
+    dialog.setWindowTitle(title)
+    dialog.setLabelText("Series name (series description):")
+    dialog.setTextValue(default)
+    dialog.resize(max(dialog.sizeHint.width(), 460), dialog.sizeHint.height())
+    if not dialog.exec_():
+        return None
+    return cleanSeriesName(dialog.textValue()) or default
+
+
 def _safe(text):
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in (text or "case"))[:40]
 
@@ -159,7 +189,36 @@ def _addToDatabase(path):
 
 # -- Scene (Slicer data bundle) -----------------------------------------------------------------------------------
 
-def exportScene(folder, case=None):
+def _isAscii(value):
+    try:
+        str(value).encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _splitTags(tags):
+    """(tags safe on a command line: plain ASCII, the others) of a {keyword: text} dict."""
+    plain, text = {}, {}
+    for key, value in tags.items():
+        (plain if _isAscii(value) else text)[key] = value
+    return plain, text
+
+
+def _setTextTags(path, text):
+    """Writes {keyword: text} into a DICOM file as UTF-8 (SpecificCharacterSet ISO_IR 192)."""
+    import pydicom
+    from pydicom.datadict import dictionary_VR, tag_for_keyword
+    dataset = pydicom.dcmread(path)
+    dataset.SpecificCharacterSet = "ISO_IR 192"
+    for key, value in text.items():
+        tag = tag_for_keyword(key)
+        if tag is not None:
+            dataset.add_new(tag, dictionary_VR(tag), str(value))
+    dataset.save_as(path)
+
+
+def exportScene(folder, case=None, seriesName=None):
     """The whole scene as a Slicer Data Bundle DICOM file in folder, filed under the study of the case's reference
     image. Returns (path, reference node or None, added to the database)."""
     import DICOMLib
@@ -173,11 +232,18 @@ def exportScene(folder, case=None):
     tags["Manufacturer"] = MANUFACTURER
     work = tempfile.mkdtemp("", "TaranisScene", slicer.app.temporaryPath)
     try:
-        exporter = DICOMLib.DICOMExportScene(referenceFile, work)
-        exporter.optionalTags = tags
-        exporter.seriesDescription = f"Taranis scene ({RESEARCH_SUFFIX})"
+        # No reference file for Slicer's exporter: it reads the dcmdump of a reference as UTF-8 and fails on
+        # other character sets (e.g. Turkish letters in ISO-8859-9). Its own template is UTF-8; only plain ASCII
+        # values go through the command line, the rest is written into the file with pydicom afterwards.
+        plain, text = _splitTags(tags)
+        description = seriesName or f"Taranis scene ({RESEARCH_SUFFIX})"
+        exporter = DICOMLib.DICOMExportScene(None, work)
+        exporter.optionalTags = plain
+        exporter.seriesDescription = description if _isAscii(description) else "Slicer Data Bundle"
         if not exporter.export() or not exporter.sdbFile or not os.path.exists(exporter.sdbFile):
             raise ExportError("Slicer could not write the scene bundle (see the log).")
+        text["SeriesDescription"] = description
+        _setTextTags(exporter.sdbFile, text)
         name = f"Taranis_scene_{_safe(case.caseID if case else '')}_{_stamp()}.dcm"
         path = os.path.join(folder, name)
         shutil.copyfile(exporter.sdbFile, path)
@@ -188,7 +254,7 @@ def exportScene(folder, case=None):
 
 # -- Segments (DICOM SEG) ---------------------------------------------------------------------------------------
 
-def exportSegments(folder, segmentationNode, case=None):
+def exportSegments(folder, segmentationNode, case=None, seriesName=None):
     """The segmentation as a DICOM SEG object referencing a DICOM image of the case. Returns (path, reference
     node, added to the database)."""
     if segmentationNode is None:
@@ -207,7 +273,7 @@ def exportSegments(folder, segmentationNode, case=None):
         segmentationNode.SetNodeReferenceID(role, reference.GetID())   # what the SEG refers to (restored below)
         exporter = DICOMSegmentationPlugin.DICOMSegmentationExporter(segmentationNode)
         name = f"Taranis_segments_{_safe(case.caseID if case else '')}_{_stamp()}.dcm"
-        metadata = {"SeriesDescription": f"Taranis segments ({RESEARCH_SUFFIX})",
+        metadata = {"SeriesDescription": seriesName or f"Taranis segments ({RESEARCH_SUFFIX})",
                     "SeriesNumber": str(SEG_SERIES_NUMBER), "ContentCreatorName": "Taranis",
                     "ClinicalTrialCoordinatingCenterName": "Taranis"}
         try:
@@ -344,7 +410,7 @@ def rtDoseDataset(doseGy, ijkToRas, tags, seriesDescription=None):
     return ds
 
 
-def exportDose(folder, doseNode, case=None):
+def exportDose(folder, doseNode, case=None, seriesName=None):
     """The dose map as RT Dose, filed under the study of the dosimetry image (same frame of reference). Returns
     (path, reference node or None, added to the database)."""
     if doseNode is None or doseNode.GetImageData() is None:
@@ -353,7 +419,7 @@ def exportDose(folder, doseNode, case=None):
     files = dicomFiles(reference)
     tags = studyTags(files[0]) if files else _caseTags(case)
     dataset = rtDoseDataset(slicer.util.arrayFromVolume(doseNode), _worldMatrix(doseNode), tags,
-                            f"{doseNode.GetName()} ({RESEARCH_SUFFIX})"[:64])
+                            seriesName or f"{doseNode.GetName()} ({RESEARCH_SUFFIX})"[:64])
     name = f"Taranis_dose_{_safe(case.caseID if case else '')}_{_stamp()}.dcm"
     path = os.path.join(folder, name)
     dataset.save_as(path, enforce_file_format=True)
@@ -391,13 +457,17 @@ def _case():
     return controller.case if controller.isActive else None
 
 
-def _run(what, function):
+def _run(what, function, seriesName=None):
+    """Asks the series name (unless given), then the folder; function(folder, seriesName) saves."""
+    seriesName = seriesName or askSeriesName(f"Save {what.lower()} as DICOM", what)
+    if not seriesName:
+        return None
     folder = _askFolder(f"Folder for the {what.lower()} (DICOM)")
     if not folder:
         return None
     slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
     try:
-        result = function(folder)
+        result = function(folder, seriesName)
     except ExportError as e:
         slicer.app.restoreOverrideCursor()
         slicer.util.errorDisplay(str(e), windowTitle=f"Save {what.lower()} as DICOM")
@@ -413,12 +483,26 @@ def _run(what, function):
     return result
 
 
-def saveSceneAsDicom():
+def saveSceneAsDicom(seriesName=None):
     case = _case()
-    return _run("Scene", lambda folder: exportScene(folder, case))
+    return _run("Scene", lambda folder, name: exportScene(folder, case, name), seriesName)
 
 
-def saveSegmentsAsDicom():
+def castorSave(kind, seriesName):
+    """Castor DICOM Browser's toolbar (handoff.json "save"): the scene and the screenshot saved the Taranis way,
+    with the series name Castor asked for. Not used without Castor."""
+    if kind == "scene":
+        saveSceneAsDicom(seriesName)
+        return True
+    if kind == "screenshot":
+        from . import capture
+        from .controller import WorkflowController
+        capture.screenshotToDicom(WorkflowController.instance(), seriesName)
+        return True
+    return False
+
+
+def saveSegmentsAsDicom(seriesName=None):
     case = _case()
     segmentation = case.roleNode(R.ROLE_SEGMENTATION) if case is not None else None
     if segmentation is None:
@@ -429,10 +513,10 @@ def saveSegmentsAsDicom():
             if not segmentations:
                 slicer.util.errorDisplay("There is no segmentation in the scene.", windowTitle="Save segments")
             return None
-    return _run("Segments", lambda folder: exportSegments(folder, segmentation, case))
+    return _run("Segments", lambda folder, name: exportSegments(folder, segmentation, case, name), seriesName)
 
 
-def saveDoseAsDicom():
+def saveDoseAsDicom(seriesName=None):
     case = _case()
     nodes = doseNodes()
     if not nodes:
@@ -442,7 +526,7 @@ def saveDoseAsDicom():
     node = nodes[0] if len(nodes) == 1 else _choose("Dose map to save", nodes)
     if node is None:
         return None
-    return _run("Dose map", lambda folder: exportDose(folder, node, case))
+    return _run("Dose map", lambda folder, name: exportDose(folder, node, case, name), seriesName)
 
 
 def _choose(title, nodes):

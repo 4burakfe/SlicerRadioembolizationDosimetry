@@ -7,7 +7,9 @@
   screenshots of a study in one series).
 
 Nothing asks for a folder for DICOM: the files are written to a temporary folder and the database keeps its own
-copy (from the DICOM browser they can be sent to a PACS). Research use only: the series descriptions say so.
+copy (from the DICOM browser they can be sent to a PACS); with the Castor DICOM Browser in use they go into Castor.
+The series name is asked first ("Taranis Report - 30.11.26 23.04"); a screenshot saved under the name of an earlier
+screenshot of the study is added to that series. Research use only.
 """
 
 import datetime
@@ -25,7 +27,7 @@ SECONDARY_CAPTURE = "1.2.840.10008.5.1.4.1.1.7"
 REPORT_SERIES = (f"Taranis dosimetry report ({DX.RESEARCH_SUFFIX})", 904)        # (description, number)
 SCREENSHOT_SERIES = (f"Taranis screenshots ({DX.RESEARCH_SUFFIX})", 905)
 
-# a study made up for cases without DICOM images, and the screenshot series of each study (this session)
+# a study made up for cases without DICOM images, and the screenshot series of each (study, series name), this session
 _caseStudies = {}
 _screenshotSeries = {}
 
@@ -139,8 +141,17 @@ def _database():
 
 
 def importCopies(paths, uids):
-    """The files copied into Slicer's DICOM database (they are temporary here)."""
+    """The files copied into Slicer's DICOM database (they are temporary here); into Castor instead when the Castor
+    DICOM Browser is in use (Castor keeps its own copy)."""
     import ctk
+    try:
+        import CastorDICOMBrowser
+        if CastorDICOMBrowser.saveDicomFiles(list(paths), "Taranis") is not None:
+            return
+    except ImportError:
+        pass
+    except Exception as e:
+        logging.warning(f"Taranis: Castor could not take the images ({e}); adding them to the DICOM database")
     database = _database()
     indexer = ctk.ctkDICOMIndexer()
     for path in paths:
@@ -215,12 +226,16 @@ def saveReportPdf(controller):
     widget.onSaveReportClicked("pdf")
 
 
-def saveReportDicom(controller):
+def saveReportDicom(controller, seriesName=None):
     title = "Save report as DICOM"
     widget = dosimetryWidget(controller)
     if widget is None:
         slicer.util.warningDisplay("There is no dosimetry calculation yet.", windowTitle=title)
         return
+    seriesName = seriesName or DX.askSeriesName(title, "Report")
+    if not seriesName:
+        return
+    series = (seriesName, REPORT_SERIES[1])
 
     def run():
         from pydicom.uid import generate_uid
@@ -230,7 +245,7 @@ def saveReportDicom(controller):
         with tempfile.TemporaryDirectory() as work:
             pages = reportPageImages(buildHtmlReport(*widget.reportContent()), work)
             comments = [f"Dosimetry report, page {n} of {len(pages)}" for n in range(1, len(pages) + 1)]
-            uids = storeImages(pages, tags, REPORT_SERIES, generate_uid(), 1, comments, 25.4 / REPORT_IMAGE_DPI)
+            uids = storeImages(pages, tags, series, generate_uid(), 1, comments, 25.4 / REPORT_IMAGE_DPI)
         try:
             widget._recordSavedReport("DICOM database")
         except Exception as e:
@@ -239,8 +254,8 @@ def saveReportDicom(controller):
 
     pages = _run(title, run)
     if pages:
-        slicer.util.showStatusMessage(f"Report ({pages} page{'s' if pages != 1 else ''}) added to the DICOM database "
-                                      f"(series {REPORT_SERIES[1]}).", 6000)
+        slicer.util.showStatusMessage(f"Report ({pages} page{'s' if pages != 1 else ''}) saved as DICOM, series "
+                                      f"\"{seriesName}\" (number {REPORT_SERIES[1]}).", 6000)
 
 
 # -- Screenshots ----------------------------------------------------------------------------------------------
@@ -264,26 +279,33 @@ def screenshotToClipboard():
     slicer.util.showStatusMessage("Screenshot copied to the clipboard.", 3000)
 
 
-def screenshotToDicom(controller):
+def screenshotToDicom(controller, seriesName=None):
     title = "Save screenshot as DICOM"
-    image = screenImage()
-    if image is None:
+    if screenImage() is None:
         slicer.util.warningDisplay("No views to capture.", windowTitle=title)
         return
+    seriesName = seriesName or DX.askSeriesName(title, "Screenshot")
+    if not seriesName:
+        return
+    image = screenImage()       # the views as they are once the dialog closed
+    if image is None:
+        return
+    series = (seriesName, SCREENSHOT_SERIES[1])
 
     def run():
         from pydicom.uid import generate_uid
         _database()
         tags = studyTags(controller.case if controller.isActive else None)
-        study = tags["StudyInstanceUID"]
+        study = (tags["StudyInstanceUID"], seriesName)
         seriesUID, count = _screenshotSeries.get(study, (generate_uid(), 0))
         with tempfile.TemporaryDirectory() as work:
             png = os.path.join(work, "screenshot.png")
             if not image.convertToFormat(qt.QImage.Format_RGB888).save(png, "PNG"):
                 raise CaptureError("Could not write the screenshot image.")
-            storeImages([png], tags, SCREENSHOT_SERIES, seriesUID, count + 1, [f"Screenshot {count + 1}"])
+            storeImages([png], tags, series, seriesUID, count + 1, [f"Screenshot {count + 1}"])
         _screenshotSeries[study] = (seriesUID, count + 1)
         return True
 
     if _run(title, run):
-        slicer.util.showStatusMessage(f"Screenshot added to the DICOM database (series {SCREENSHOT_SERIES[1]}).", 5000)
+        slicer.util.showStatusMessage(f"Screenshot saved as DICOM, series \"{seriesName}\" "
+                                      f"(number {SCREENSHOT_SERIES[1]}).", 5000)

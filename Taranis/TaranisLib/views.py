@@ -233,6 +233,21 @@ def setLayoutMode(mode):
     setattr(slicer, D.LAYOUT_MODE_ATTRIBUTE, mode if mode in ("single", "dual") else None)
 
 
+def leaveDualMonitorLayoutsAfterClose():
+    """After a scene close: when a Taranis dual monitor layout (segmentation or dosimetry results) is shown, switch
+    to Slicer's conventional layout, so its second-screen window closes too. The next case opens the dual monitor
+    layout again (both pick it when none of their own layouts is shown)."""
+    from . import dosimetry as D
+    layoutManager = slicer.app.layoutManager()
+    if layoutManager is None:
+        return
+    if slicer.mrmlScene.IsImporting() or slicer.mrmlScene.IsClosing() or slicer.mrmlScene.IsBatchProcessing():
+        return   # a scene load right after the close keeps its own layout
+    if layoutManager.layout in (SEGMENTATION_DUAL_LAYOUT_ID, D.RESULTS_DUAL_LAYOUT_ID):
+        layoutManager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutConventionalView)
+        logging.info("Taranis: scene closed, dual monitor layout and its second-screen window closed")
+
+
 def threeDWindow():
     """The separate window holding the 3D view in the dual monitor layout, or None."""
     layoutManager = slicer.app.layoutManager()
