@@ -33,12 +33,13 @@ from TaranisLib import roles as R
 from TaranisLib import workflow as W
 from TaranisLib import vascular as V
 from TaranisLib import cbct as C
-from TaranisLib.widgets import allowNarrowPanel
+from TaranisLib.widgets import allowNarrowPanel, tidyPanel, BottomPanel
 from TaranisLib.case import (TaranisCase, P_PLANNING_SKIPPED, P_PLANNING_REVIEWED, REF_PLANNING_INJECTION,
                              REF_PLANNING_TIPS)
 from TaranisLib.controller import (controlPoints, planningResults, segmentIDs, segmentRole, isCandidate,
                                    WorkflowController)
 
+BOTTOM_PANEL_HEIGHT = 300   # px, first height of the panel below the views (steps 1-3)
 DISCLAIMER = ("⚠ NOT A MEDICAL DEVICE. RESEARCH USE ONLY. The predicted territory is a model of where the "
               "microspheres may go, built from the visible arterial tree: it does not replace the angiography, the "
               "MAA scan or the operator's judgement.")
@@ -231,8 +232,8 @@ class CBCTPlanningWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.layout.addWidget(inputsBox)
 
         # -- 1. Arterial tree --
-        treeBox = ctk.ctkCollapsibleButton()
-        treeBox.text = "1. Arterial tree"
+        # steps 1-3 are in a panel below the views (BottomPanel), side by side
+        treeBox = qt.QGroupBox("1. Arterial tree")
         treeLayout = qt.QFormLayout(treeBox)
         treeLayout.addRow(smallGray("Place the injection point at the catheter tip of the CBCT run, inside the "
                                     "contrast-filled artery, then extract the tree. Review it, erase veins, bone or the "
@@ -305,11 +306,9 @@ class CBCTPlanningWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         treeLayout.addRow(row)
         self.treeLabel = smallGray()
         treeLayout.addRow(self.treeLabel)
-        self.layout.addWidget(treeBox)
 
         # -- 2. Planned tips --
-        tipsBox = ctk.ctkCollapsibleButton()
-        tipsBox.text = "2. Planned catheter tips and territories"
+        tipsBox = qt.QGroupBox("2. Planned catheter tips and territories")
         tipsLayout = qt.QFormLayout(tipsBox)
         row = qt.QHBoxLayout()
         addTipButton = qt.QPushButton("Add planned tip")
@@ -378,12 +377,9 @@ class CBCTPlanningWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                        "coil-embolised or not reached at this tip).")
         self.reviewedButton.connect("clicked()", self.onMarkReviewed)
         tipsLayout.addRow(self.reviewedButton)
-        self.layout.addWidget(tipsBox)
 
         # -- 3. Feeder finder --
-        feedersBox = ctk.ctkCollapsibleButton()
-        feedersBox.text = "3. Feeder finder"
-        feedersBox.collapsed = True
+        feedersBox = qt.QGroupBox("3. Feeder finder")
         feedersLayout = qt.QFormLayout(feedersBox)
         self.tumourCombo = qt.QComboBox()
         feedersLayout.addRow("Tumour:", self.tumourCombo)
@@ -397,7 +393,6 @@ class CBCTPlanningWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         feedersLayout.addRow(useButton)
         self.feedersLabel = smallGray()
         feedersLayout.addRow(self.feedersLabel)
-        self.layout.addWidget(feedersBox)
 
         # -- 4. Enhancement --
         enhancementBox = ctk.ctkCollapsibleButton()
@@ -497,13 +492,16 @@ class CBCTPlanningWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._autoPredictTimer.setInterval(400)
         self._autoPredictTimer.connect("timeout()", self._autoPredict)
         self._observedTips = None
+        self.bottomPanel = BottomPanel("CBCTPlanningSteps", [treeBox, tipsBox, feedersBox], height=BOTTOM_PANEL_HEIGHT)
 
     def cleanup(self):
         self.removeObservers()
         self._closeSession()
+        self.bottomPanel.remove()
 
     def enter(self):
-        allowNarrowPanel(self.parent)   # long names must not widen the panel
+        tidyPanel(self.parent)   # long names must not widen the panel; controls are never squeezed
+        self.bottomPanel.setVisible(True)
         self._fillFromCase()
         self._observeTips()
         self._observeInjection()
@@ -531,6 +529,7 @@ class CBCTPlanningWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             logging.warning(f"CBCT planning: could not show the planning layout: {e}")
 
     def exit(self):
+        self.bottomPanel.setVisible(False)
         interaction = slicer.app.applicationLogic().GetInteractionNode()
         if interaction is not None and interaction.GetCurrentInteractionMode() == interaction.Place:
             interaction.SetCurrentInteractionMode(interaction.ViewTransform)

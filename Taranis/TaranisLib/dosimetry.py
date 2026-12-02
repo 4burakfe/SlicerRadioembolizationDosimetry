@@ -31,8 +31,8 @@ ISODOSE_COLORS = [
     ("green-gold", (0.70, 0.78, 0.00)),
     ("yellow", (1.00, 1.00, 0.00)),
     ("orange", (1.00, 0.55, 0.00)),
+    ("red-orange", (1.00, 0.27, 0.00)),
     ("red", (1.00, 0.00, 0.00)),
-    ("dark red", (0.60, 0.00, 0.00)),
     ("magenta", (1.00, 0.00, 1.00)),
 ]
 ISODOSE_PRESETS = [
@@ -2244,6 +2244,8 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
             self._segmentEditTimer.start()
 
     def cleanup(self):
+        if getattr(self, "bottomPanel", None) is not None:
+            self.bottomPanel.remove()
         self._observeSegmentation(None)
         for tag in self._sceneObservations:
             slicer.mrmlScene.RemoveObserver(tag)
@@ -2257,8 +2259,10 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
 
     def enter(self):
         """Opening the module shows the results layout (single or dual monitor)."""
-        from .widgets import allowNarrowPanel
-        allowNarrowPanel(self.parent)   # long names must not widen the panel
+        from .widgets import tidyPanel
+        tidyPanel(self.parent)   # long names must not widen the panel; controls are never squeezed
+        if getattr(self, "bottomPanel", None) is not None:
+            self.bottomPanel.setVisible(True)
         self._entered = True
         self._writeActiveModuleFlag(True)
         self._applyLayout()
@@ -2276,6 +2280,8 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
             logging.warning(f"Could not isolate the results views: {e}")
 
     def exit(self):
+        if getattr(self, "bottomPanel", None) is not None:
+            self.bottomPanel.setVisible(False)
         self._entered = False
         self._writeActiveModuleFlag(False)
         self._previewTimer.stop()
@@ -2353,6 +2359,7 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
                                        lambda *args: self._schedulePreview(slices=True, recenter=True))
         self.spectSelector.connect("currentNodeChanged(vtkMRMLNode*)", lambda *args: self._schedulePreview(
             slices=True, recenter=self.referenceSelector.currentNode() is None))
+        self.spectSelector.connect("currentNodeChanged(vtkMRMLNode*)", self._autoSelectNuclide)
         self.segmentationSelector.connect("currentNodeChanged(vtkMRMLNode*)",
                                           lambda *args: self._schedulePreview(segments=True))
         self.liverSegmentSelector.widget.connect("currentIndexChanged(int)",
@@ -2456,6 +2463,65 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
                     item.setToolTip(text)
                     table.setItem(row, col, item)
         table.resizeColumnsToContents()
+        if table is not getattr(self, "customResultTable", None):
+            self._rebuildResultsTable()
+
+    def _rebuildResultsTable(self):
+        """The one results table shown: segment doses, D values and V values side by side, one row per segment
+        (the three tables behind it keep the data for the scene and the report)."""
+        combined = getattr(self, "resultsTable", None)
+        if combined is None:
+            return
+        def header(table):
+            return [table.horizontalHeaderItem(c).text() if table.horizontalHeaderItem(c) else ""
+                    for c in range(table.columnCount)]
+        def text(table, row, column):
+            item = table.item(row, column)
+            return item.text() if item is not None else ""
+        doseTable, dTable, vTable = self.segmentDoseTable, self.dValueTable, self.vValueTable
+        extra = []   # (table, columns, {segment: row})
+        for table in (dTable, vTable):
+            rows = {text(table, r, 0): r for r in range(table.rowCount)}
+            extra.append((table, list(range(1, table.columnCount)), rows))
+        headers = header(doseTable) + [header(t)[c] for t, cols, _ in extra for c in cols]
+        names = [text(doseTable, r, 0) for r in range(doseTable.rowCount)]
+        for _, _, rows in extra:   # segments only in the D / V tables
+            names += [name for name in rows if name not in names]
+        segmentation = None   # the colour of each segment in a narrow first column
+        for node in (getattr(self, "_resultsSegmentationNode", None), self.segmentationSelector.currentNode()):
+            if node is not None and slicer.mrmlScene.IsNodePresent(node) and node.GetSegmentation() is not None:
+                segmentation = node.GetSegmentation()
+                break
+        combined.setRowCount(0)
+        combined.setColumnCount(len(headers) + 1)
+        combined.setHorizontalHeaderLabels([""] + headers)
+        doseRows = {text(doseTable, r, 0): r for r in range(doseTable.rowCount)}
+        for name in names:
+            row = combined.rowCount
+            combined.insertRow(row)
+            values = []
+            if name in doseRows:
+                values += [text(doseTable, doseRows[name], c) for c in range(doseTable.columnCount)]
+            else:
+                values += [name] + [""] * (doseTable.columnCount - 1)
+            for table, cols, rows in extra:
+                values += [text(table, rows[name], c) if name in rows else "" for c in cols]
+            segment = None
+            if segmentation is not None:
+                segmentId = segmentation.GetSegmentIdBySegmentName(name)
+                segment = segmentation.GetSegment(segmentId) if segmentId else None
+            if segment is not None:
+                swatch = qt.QTableWidgetItem("")
+                r, g, b = segment.GetColor()
+                swatch.setBackground(qt.QBrush(qt.QColor(int(r * 255), int(g * 255), int(b * 255))))
+                combined.setItem(row, 0, swatch)
+            for column, value in enumerate(values):
+                if value != "":
+                    item = qt.QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    combined.setItem(row, column + 1, item)
+        combined.resizeColumnsToContents()
+        combined.setColumnWidth(0, 14)
 
     def onCustomMetricChanged(self, index):
         if index == 0:  # D: x is a volume percentage
@@ -2686,6 +2752,7 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
         """Forget the last calculation: tables, report data and display state."""
         for table in (self.segmentDoseTable, self.dValueTable, self.vValueTable, self.customResultTable):
             table.setRowCount(0)
+        self._rebuildResultsTable()
         self.resultNoteLabel.setText("")
         self.customSegmentList.clear()
         self.customCollapsibleButton.setEnabled(False)
@@ -2886,7 +2953,7 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
     # -- dose calculation method: local deposition or (experimental) voxel S ------------------------------------
 
     def _buildDoseMethodBox(self, parentLayout):
-        """'Dose calculation method' box: method, radionuclide of the kernel (voxel S only) and a description."""
+        """'Dose calculation method' box: therapy radionuclide, method and a description."""
         box = qt.QGroupBox("Dose calculation method")
         layout = qt.QFormLayout(box)
         self.doseMethodComboBox = qt.QComboBox()
@@ -2896,14 +2963,16 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
             "Local deposition (LDM): the decay energy of a voxel is absorbed in that voxel.\n"
             "Voxel S value / dose point kernel (experimental): the energy is spread to the neighbouring voxels with a "
             "radionuclide kernel built for the image's voxel size.")
-        layout.addRow("Method:", self.doseMethodComboBox)
         self.nuclideLabel = qt.QLabel("Radionuclide:")
         self.nuclideComboBox = qt.QComboBox()
         for nuclide, properties in DK.NUCLIDES.items():
             self.nuclideComboBox.addItem(properties["label"], nuclide)
-        self.nuclideComboBox.setToolTip("Radionuclide of the dose point kernel (only Y-90 for now). Its conversion "
-                                        "factor and half-life are used and cannot be changed.")
+        self.nuclideComboBox.setToolTip("Therapy radionuclide (Y-90 by default; Ho-166 is selected automatically "
+                                        "for a Ho-166 image). Selecting it sets the conversion factor and the "
+                                        "half-life (locked with the voxel S method, whose dose point kernel is for "
+                                        "this radionuclide).")
         layout.addRow(self.nuclideLabel, self.nuclideComboBox)
+        layout.addRow("Method:", self.doseMethodComboBox)
         self.doseMethodInfoLabel = qt.QLabel()
         self.doseMethodInfoLabel.setWordWrap(True)
         self.doseMethodInfoLabel.setTextFormat(qt.Qt.RichText)
@@ -2938,15 +3007,45 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
             return
         method, nuclide = self.currentDoseMethod(), self.currentNuclide()
         voxelS = method == DK.METHOD_VOXEL_S
-        self.nuclideLabel.setVisible(voxelS)
-        self.nuclideComboBox.setVisible(voxelS)
-        self.doseMethodInfoLabel.setText(DK.methodDescriptionHtml(method, nuclide))
+        description = DK.methodDescriptionHtml(method, nuclide)
+        if voxelS and not DK.kernelAvailable(nuclide):
+            description = (f"<b style='color:#d32f2f'>No {DK.NUCLIDES[nuclide]['label']} dose point kernel files in "
+                           f"{DK.KERNEL_FOLDER}: use local deposition (LDM).</b><br>" + description)
+        self.doseMethodInfoLabel.setText(description)
+        if nuclide != getattr(self, "_physicsNuclide", None):
+            # another radionuclide: its conversion factor and half-life (editable again with LDM)
+            self._physicsNuclide = nuclide
+            for attributeName, key in (("conversionFactorSpinBox", "conversionFactor"), ("halfLifeSpinBox", "halfLifeH")):
+                widget = getattr(self, attributeName, None)
+                if widget is not None:
+                    widget.setValue(DK.NUCLIDES[nuclide][key])
         self._applyPhysicsLock()
         self._updatePhysicsNote()
         self._onDoseMethodChangedModule()
 
     def _onDoseMethodChangedModule(self):
         pass   # module-specific updates (e.g. the dose estimates of the patient-relative module)
+
+    def _autoSelectNuclide(self, node=None):
+        """Select the therapy radionuclide of a new dosimetry image (Ho-166 / Y-90 from its DICOM half-life or names);
+        an image that does not tell (e.g. Tc-99m MAA) keeps the current choice. Not while a scene is restored."""
+        if node is None or getattr(self, "_restoring", False) or getattr(self, "nuclideComboBox", None) is None:
+            return
+        try:
+            from TaranisLib import roles as R
+            from TaranisLib.case import volumeInfo
+            info = volumeInfo(node)
+            nuclide = R.therapyNuclide(None, info.radionuclideHalfLife,
+                                       f"{info.radionuclide} {info.radiopharmaceutical} {node.GetName()} "
+                                       f"{info.seriesDescription or ''}")
+        except Exception as e:
+            logging.warning(f"Could not read the radionuclide of '{node.GetName()}': {e}")
+            return
+        if nuclide in DK.NUCLIDES and nuclide != self.currentNuclide():
+            index = self.nuclideComboBox.findData(nuclide)
+            if index >= 0:
+                self.nuclideComboBox.setCurrentIndex(index)
+                logging.info(f"Therapy radionuclide set to {nuclide} from '{node.GetName()}'.")
 
     def _applyPhysicsLock(self):
         """Voxel S: conversion factor and half-life fixed to the kernel's radionuclide (not editable)."""
@@ -3665,6 +3764,9 @@ class DosimetryLogicBase(ScriptedLoadableModuleLogic):
             slicer.util.resetThreeDViews()
 
 
+RESULTS_PANEL_HEIGHT = 280   # px, first height of the results panel below the views
+RESULTS_PANEL_FONT_SCALE = 0.75   # its text size relative to the module panel
+
 __all__ = [
     "ISODOSE_COLORS",
     "ISODOSE_PRESETS",
@@ -3755,6 +3857,8 @@ __all__ = [
     "REPORT_DISCLAIMER",
     "REPORT_WARNING",
     "segmentDoseTable",
+    "RESULTS_PANEL_HEIGHT",
+    "RESULTS_PANEL_FONT_SCALE",
     "parseMetricLines",
     "metricTable",
     "reportBlocks",

@@ -30,6 +30,8 @@ NON_DOSIMETRY_ROLES = CBCT_ROLES + AUXILIARY_ROLES   # their changes do not make
 TYPE_MAA_SPECT = "MAA_SPECT"
 TYPE_Y90_SPECT = "Y90_SPECT"
 TYPE_Y90_PET = "Y90_PET"
+TYPE_HO166_SCOUT = "HO166_SCOUT"     # Ho-166 scout dose SPECT (pre-therapy, Ho-166 microspheres)
+TYPE_HO166_SPECT = "HO166_SPECT"     # Ho-166 SPECT after the treatment dose
 TYPE_FDG_PET = "FDG_PET"
 TYPE_DOTATATE_PET = "DOTATATE_PET"
 TYPE_OTHER_PET = "OTHER_PET"
@@ -42,6 +44,8 @@ TYPE_LABELS = {
     TYPE_MAA_SPECT: "Tc-99m MAA SPECT",
     TYPE_Y90_SPECT: "Y-90 SPECT (bremsstrahlung)",
     TYPE_Y90_PET: "Y-90 PET",
+    TYPE_HO166_SCOUT: "Ho-166 scout SPECT",
+    TYPE_HO166_SPECT: "Ho-166 SPECT (post-therapy)",
     TYPE_FDG_PET: "FDG PET",
     TYPE_DOTATATE_PET: "DOTATATE PET (SSTR)",
     TYPE_OTHER_PET: "Other PET",
@@ -51,7 +55,24 @@ TYPE_LABELS = {
     TYPE_OTHER: "Other",
 }
 
-DOSIMETRY_TYPES = [TYPE_MAA_SPECT, TYPE_Y90_SPECT, TYPE_Y90_PET]
+# Short names for the narrow type selectors of the Data step (the full name is the item's tooltip)
+TYPE_SHORT_LABELS = {
+    TYPE_MAA_SPECT: "MAA SPECT",
+    TYPE_Y90_SPECT: "Y-90 SPECT",
+    TYPE_Y90_PET: "Y-90 PET",
+    TYPE_HO166_SCOUT: "Ho-166 scout",
+    TYPE_HO166_SPECT: "Ho-166 SPECT",
+    TYPE_FDG_PET: "FDG PET",
+    TYPE_DOTATATE_PET: "DOTATATE",
+    TYPE_OTHER_PET: "Other PET",
+}
+
+DOSIMETRY_TYPES = [TYPE_MAA_SPECT, TYPE_Y90_SPECT, TYPE_Y90_PET, TYPE_HO166_SCOUT, TYPE_HO166_SPECT]
+HO166_TYPES = (TYPE_HO166_SCOUT, TYPE_HO166_SPECT)
+
+# Therapy radionuclides (the physics of the dose calculation: see dosekernel.NUCLIDES and doseguard.ISOTOPES)
+NUCLIDE_Y90 = "Y-90"
+NUCLIDE_HO166 = "Ho-166"
 METABOLIC_TYPES = [TYPE_FDG_PET, TYPE_DOTATATE_PET, TYPE_OTHER_PET]
 ANATOMY_TYPES = [TYPE_CT, TYPE_MRI]
 
@@ -71,8 +92,8 @@ ROLE_TYPES.update({role: DOSIMETRY_TYPES + METABOLIC_TYPES + ANATOMY_TYPES + [TY
 ROLE_INFO = {
     ROLE_DOSIMETRY: (
         "Dosimetry image", "Required",
-        "Tc-99m MAA SPECT (pre-therapy), Y-90 SPECT or Y-90 PET (post-therapy). The dose is calculated on this "
-        "image."),
+        "Tc-99m MAA SPECT or Ho-166 scout SPECT (pre-therapy), Y-90 SPECT, Y-90 PET or Ho-166 SPECT "
+        "(post-therapy). The dose is calculated on this image."),
     ROLE_DOSIMETRY_ANATOMY: (
         "Its anatomical image", "Required: this or the reference",
         "The CT (or MRI) acquired together with the dosimetry image, e.g. the CT of the SPECT/CT or PET/CT."),
@@ -126,9 +147,9 @@ MICROSPHERE_LABELS = {MICROSPHERES_GLASS: "Glass microspheres", MICROSPHERES_RES
 
 
 def scenarioForType(imageType):
-    if imageType == TYPE_MAA_SPECT:
+    if imageType in (TYPE_MAA_SPECT, TYPE_HO166_SCOUT):
         return SCENARIO_PRE
-    if imageType in (TYPE_Y90_SPECT, TYPE_Y90_PET):
+    if imageType in (TYPE_Y90_SPECT, TYPE_Y90_PET, TYPE_HO166_SPECT):
         return SCENARIO_POST
     return None
 
@@ -144,6 +165,12 @@ def modeOptions(imageType):
     if imageType == TYPE_Y90_PET:
         return [(MODE_RELATIVE, True, ""),
                 (MODE_ABSOLUTE, True, "Recommended for quantitative Y-90 PET.")]
+    if imageType == TYPE_HO166_SCOUT:
+        return [(MODE_RELATIVE, True, ""),
+                (MODE_ABSOLUTE, False, "Not possible: the scout activity is not the treatment activity.")]
+    if imageType == TYPE_HO166_SPECT:
+        return [(MODE_RELATIVE, True, ""),
+                (MODE_ABSOLUTE, True, "Only for a quantitatively calibrated Ho-166 reconstruction (Bq/mL).")]
     return [(MODE_RELATIVE, True, ""), (MODE_ABSOLUTE, False, "Select the dosimetry image type first.")]
 
 
@@ -189,6 +216,33 @@ def radionuclideProblem(modality, halfLifeSeconds, nuclideText):
         return ""
     if _contains(lowered, _NON_Y90_NUCLIDE_WORDS):
         return text
+    return ""
+
+
+HO166_HALF_LIFE_S = 96566.0   # 26.824 h
+
+
+def therapyNuclide(imageType=None, halfLifeSeconds=None, nuclideText=""):
+    """Therapy radionuclide of a dosimetry image: NUCLIDE_HO166, NUCLIDE_Y90, or "" when the image does not tell
+    (e.g. Tc-99m MAA: the treatment radionuclide is then the default, Y-90, or the user's choice).
+    The image type decides; then the DICOM half-life (0018,1075); then the radionuclide / radiopharmaceutical
+    names."""
+    if imageType in HO166_TYPES:
+        return NUCLIDE_HO166
+    if imageType in (TYPE_Y90_SPECT, TYPE_Y90_PET):
+        return NUCLIDE_Y90
+    if imageType == TYPE_MAA_SPECT:
+        return ""
+    if halfLifeSeconds and halfLifeSeconds > 0:
+        if abs(halfLifeSeconds / HO166_HALF_LIFE_S - 1) <= _HALF_LIFE_TOLERANCE:
+            return NUCLIDE_HO166
+        if abs(halfLifeSeconds / Y90_HALF_LIFE_S - 1) <= _HALF_LIFE_TOLERANCE:
+            return NUCLIDE_Y90
+    text = (nuclideText or "").lower()
+    if _contains(text, _HO166_WORDS):
+        return NUCLIDE_HO166
+    if _contains(text, ["y90", "y-90", "90y", "^90^y", "yttrium"]):
+        return NUCLIDE_Y90
     return ""
 
 
@@ -307,6 +361,8 @@ def dicomDateTime(date, time=""):
 
 _Y90_WORDS = ["y90", "y-90", "90y", "yttrium", "bremss", "brems", "sirt", "tare", "theraspheres", "therasphere",
               "sirspheres", "sir-spheres"]
+_HO166_WORDS = ["ho166", "ho-166", "166ho", "^166^ho", "holmium", "quirem"]
+_SCOUT_WORDS = ["scout"]
 _MAA_WORDS = ["maa", "technetium", "tc99", "tc-99", "99mtc", "tc99m", "shunt", "lsf", "macroaggregated"]
 _FDG_WORDS = ["fdg", "fluorodeoxyglucose", "fludeoxyglucose"]
 _DOTA_WORDS = ["dota", "tate", "dotatoc", "dotanoc", "gallium", "ga68", "ga-68", "68ga", "cu64", "64cu",
@@ -386,6 +442,8 @@ def guessType(info):
     modality = guessModality(info)
     text = _text(info)
     if modality == "NM":
+        if _contains(text, _HO166_WORDS):
+            return TYPE_HO166_SCOUT if _contains(text, _SCOUT_WORDS) else TYPE_HO166_SPECT
         if _contains(text, _MAA_WORDS):
             return TYPE_MAA_SPECT
         if _contains(text, _Y90_WORDS):

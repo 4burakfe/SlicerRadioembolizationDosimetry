@@ -1303,6 +1303,11 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def enter(self):
         allowNarrowPanel(self.parent)   # long names must not widen the panel
+        try:   # with Taranis: controls are never squeezed and form rows wrap in a narrow panel
+            from TaranisLib.widgets import tidyPanel
+            tidyPanel(self.parent)
+        except ImportError:
+            pass
         self.initializeParameterNode()
         # show the images in EasyReg's own layout right away (after the inputs are restored or filled in)
         qt.QTimer.singleShot(0, self._showLayoutOnEnter)
@@ -1438,6 +1443,36 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """Select the registration path (also used by the Taranis workflow)."""
         self.pathButtons[path].setChecked(True)
         self.onPathChanged()
+
+    def startManualCorrection(self, movingVolume, referenceVolume):
+        """Correct the alignment of an already registered (or acquired together) pair by hand, e.g. the SPECT of a
+        SPECT/CT on its own CT, a PET on its CT or MRI: functional-only path with the image and its anatomy, the
+        move / rotate handles switched on. Used by the Taranis workflow (Registration step: Correct alignment)."""
+        self.setPath(PATH_FUNCTIONAL)
+        self.spectSelector.setCurrentNode(movingVolume)
+        self.referenceSelector.setCurrentNode(referenceVolume)
+        # a live registration shared with other images (e.g. the SPECT following its CT to the reference) must be
+        # applied first, otherwise the handles would move the other images too
+        parent = movingVolume.GetParentTransformNode() if movingVolume is not None else None
+        if parent is not None and parent.GetAttribute(TRANSFORM_ATTRIBUTE) == "1" \
+                and not parent.GetAttribute(HARDENED_ATTRIBUTE):
+            others = [node for node in nodesUnderTransform(parent)
+                      if node is not movingVolume and node.IsA("vtkMRMLVolumeNode")]
+            if others:
+                names = ", ".join(node.GetName() for node in others)
+                if not slicer.util.confirmYesNoDisplay(
+                        f"'{movingVolume.GetName()}' still moves together with {names} under the registration "
+                        f"'{parent.GetName()}'.\n\nApply (harden) that registration now, so that only "
+                        f"'{movingVolume.GetName()}' is corrected?", windowTitle="EasyReg"):
+                    return
+                with slicer.util.WaitCursor():
+                    self.logic.hardenRegistration(parent)
+        self.functionalBox.collapsed = False
+        self.handlesButton.checked = True   # onHandlesToggled: creates the correction transform, shows the handles
+        if self.handlesButton.checked:
+            self.functionalStatusLabel.text = (
+                f"Correcting '{movingVolume.GetName()}' on '{referenceVolume.GetName()}': drag the handles in the "
+                "views (or use the Transforms module), then Harden transform in step 4.")
 
     def onPathChanged(self, *args):
         # store the path first: _applyPath may create the landmark nodes, which refreshes the GUI from the

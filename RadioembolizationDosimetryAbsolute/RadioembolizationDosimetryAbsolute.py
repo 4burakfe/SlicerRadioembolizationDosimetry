@@ -330,8 +330,7 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
 
         # ---- Display windowing of the slice views ----
         windowBox = qt.QGroupBox("Display windowing")
-        windowLayout = qt.QFormLayout(windowBox)
-        parametersLayout.addWidget(windowBox)
+        windowLayout = qt.QFormLayout(windowBox)   # in the panel below the views (bottomPanel)
         referenceGrid = qt.QGridLayout()
         self.referenceWindowButtons = []
         for index, preset in enumerate(REFERENCE_WINDOW_PRESETS):
@@ -355,9 +354,10 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
         self._updateWindowButtons()
 
         # ---- Segment categories ----
-        categoryBox = qt.QGroupBox("Segment categories")
+        categoryBox = ctk.ctkCollapsibleButton()   # added last to the module panel, collapsed
+        categoryBox.text = "Segment categories"
+        categoryBox.collapsed = True
         categoryBoxLayout = qt.QVBoxLayout(categoryBox)
-        parametersLayout.addWidget(categoryBox)
         categoryInfoLabel = qt.QLabel(
             "Select segments on the left and move them into a category with > (back with <). "
             "Colours after calculation: whole liver white, tumors pink, normal tissue turquoise, "
@@ -400,26 +400,29 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
             "estimated from a CT reference image.")
         generalLayout.addRow("Lung Density (g/mL):", self.lungDensitySpinBox)
 
+        # isodose and outline display: in the panel below the views (bottomPanel)
+        displayBox = qt.QGroupBox("Isodose and outlines")
+        displayLayout = qt.QFormLayout(displayBox)
         self.isodosePresetComboBox = qt.QComboBox()
         for name, _ in ISODOSE_PRESETS:
             self.isodosePresetComboBox.addItem(name)
         self.isodosePresetComboBox.setToolTip("Isodose levels and colours. Changing it updates existing isodose surfaces.")
-        generalLayout.addRow("Isodose set: ", self.isodosePresetComboBox)
+        displayLayout.addRow("Isodose set: ", self.isodosePresetComboBox)
         self.isodoseLegendLabel = qt.QLabel()
         self.isodoseLegendLabel.setTextFormat(qt.Qt.RichText)
         self.isodoseLegendLabel.setWordWrap(True)
-        generalLayout.addRow("", self.isodoseLegendLabel)
+        displayLayout.addRow("", self.isodoseLegendLabel)
         self.isodoseSliceToggleButton = qt.QPushButton()
         self.isodoseSliceToggleButton.setCheckable(True)
         self.isodoseSliceToggleButton.setChecked(True)
         self.isodoseSliceToggleButton.setToolTip("Show or hide the isodose lines (and legend) in the bottom-middle view.")
-        generalLayout.addRow("", self.isodoseSliceToggleButton)
+        displayLayout.addRow("", self.isodoseSliceToggleButton)
         self.segmentLabelToggleButton = qt.QPushButton()
         self.segmentLabelToggleButton.setCheckable(True)
         self.segmentLabelToggleButton.setChecked(True)
         self.segmentLabelToggleButton.setToolTip(
             "Show or hide segment names with leader lines in the slice views (bottom row).")
-        generalLayout.addRow("", self.segmentLabelToggleButton)
+        displayLayout.addRow("", self.segmentLabelToggleButton)
 
         self.segmentOutlineThicknessSpinBox = qt.QSpinBox()
         self.segmentOutlineThicknessSpinBox.setRange(1, 10)
@@ -427,7 +430,7 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
         self.segmentOutlineThicknessSpinBox.setSuffix(" px")
         self.segmentOutlineThicknessSpinBox.setToolTip("Thickness of the segment outlines in the slice views. "
                                                        "Applied immediately.")
-        generalLayout.addRow("Segment line thickness:", self.segmentOutlineThicknessSpinBox)
+        displayLayout.addRow("Segment line thickness:", self.segmentOutlineThicknessSpinBox)
 
         self.isodoseLineThicknessSpinBox = qt.QSpinBox()
         self.isodoseLineThicknessSpinBox.setRange(1, 10)
@@ -435,7 +438,7 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
         self.isodoseLineThicknessSpinBox.setSuffix(" px")
         self.isodoseLineThicknessSpinBox.setToolTip("Thickness of the isodose lines in the slice view. "
                                                     "Applied immediately.")
-        generalLayout.addRow("Isodose line thickness:", self.isodoseLineThicknessSpinBox)
+        displayLayout.addRow("Isodose line thickness:", self.isodoseLineThicknessSpinBox)
 
         self.outputVolumeSelector = self._makeNodeSelector(
             "vtkMRMLScalarVolumeNode", "Output volume for the Gy map. If none is selected, a new one is created.",
@@ -496,29 +499,26 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
         self.calculateButton.toolTip = "Perform dosimetric calculations and show the results layout."
         parametersLayout.addWidget(self.calculateButton)
 
-        # ---- Results ----
-        resultsCollapsibleButton = ctk.ctkCollapsibleButton()
-        resultsCollapsibleButton.text = "Results"
-        self.layout.addWidget(resultsCollapsibleButton)
-        resultsLayout = qt.QVBoxLayout(resultsCollapsibleButton)
-
-        resultsLayout.addWidget(qt.QLabel("Segment doses:"))
-        self.segmentDoseTable = self._makeTable(["Segment", "Category", "Dose (Gy)", "Volume (mL)", "Mass (g)",
-                                                "Activity (MBq)"], 220)
-        resultsLayout.addWidget(self.segmentDoseTable)
-
+        # ---- Results: one table (segment doses, D and V values) in the panel below the views ----
+        resultsBox = qt.QGroupBox("Results")
+        resultsLayout = qt.QVBoxLayout(resultsBox)
+        self.resultsTable = self._makeTable(["Segment"], 120)
+        self.resultsTable.setToolTip("Dose, volume, mass and activity of each segment; D values (Gy): minimum dose "
+                                     "to the hottest x % of the volume; V values (%): percentage of the volume "
+                                     "receiving at least x Gy.")
+        resultsLayout.addWidget(self.resultsTable, 1)
         self.resultNoteLabel = qt.QLabel()
         self.resultNoteLabel.setWordWrap(True)
         resultsLayout.addWidget(self.resultNoteLabel)
-
-        resultsLayout.addWidget(qt.QLabel("D values (Gy) - minimum dose to the hottest x % of the volume:"))
-        self.dValueTable = self._makeTable(["Segment"] + [f"D{x}" for x in D_METRICS], 170)
-        resultsLayout.addWidget(self.dValueTable)
-
-        resultsLayout.addWidget(qt.QLabel("V values (%) - percentage of the volume receiving at least x Gy:"))
-        self.vValueTable = self._makeTable(["Segment"] + [f"V{x}" for x in V_METRICS], 170)
-        resultsLayout.addWidget(self.vValueTable)
-
+        # the three result tables keep the data (saved with the scene, restored, used by the report); only the
+        # combined table is shown
+        self.segmentDoseTable = self._makeTable(["Segment", "Category", "Dose (Gy)", "Volume (mL)", "Mass (g)",
+                                                "Activity (MBq)"], 0)
+        self.dValueTable = self._makeTable(["Segment"] + [f"D{x}" for x in D_METRICS], 0)
+        self.vValueTable = self._makeTable(["Segment"] + [f"V{x}" for x in V_METRICS], 0)
+        for table in (self.segmentDoseTable, self.dValueTable, self.vValueTable):
+            table.setParent(resultsBox)
+            table.hide()
         self._addReportButtons(resultsLayout)
 
         # ---- Custom DVH metrics ----
@@ -550,6 +550,20 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
 
         self.customResultTable = self._makeTable(["Segment", "Metric", "Value"], 140)
         customLayout.addRow(self.customResultTable)
+
+        self.layout.addWidget(categoryBox)
+
+        # ---- Panel below the views: display settings | results ----
+        displayColumn = qt.QWidget()
+        displayColumnLayout = qt.QVBoxLayout(displayColumn)
+        displayColumnLayout.setContentsMargins(0, 0, 0, 0)
+        displayColumnLayout.addWidget(windowBox)
+        displayColumnLayout.addWidget(displayBox)
+        displayColumnLayout.addStretch(1)
+        from TaranisLib.widgets import BottomPanel
+        self.bottomPanel = BottomPanel(f"{self.__class__.__name__}Results", [displayColumn, resultsBox],
+                                       height=RESULTS_PANEL_HEIGHT, stretches=[1, 2],
+                                       fontScale=RESULTS_PANEL_FONT_SCALE)
 
         # ---- Connections ----
         self.segmentationSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.onSegmentationNodeChanged)

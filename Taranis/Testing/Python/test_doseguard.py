@@ -96,17 +96,35 @@ class DoseGuardTest(unittest.TestCase):
     def test_non_default_physics(self):
         self.assertEqual(DG.physicsNote(49.67, 64.2), "")
         self.assertEqual(DG.physicsNote(49.9), "")                     # within 1 %
-        note = DG.physicsNote(15.87, 26.8)
-        self.assertIn("conversion factor 15.87 J/GBq (Y-90: 49.67)", note)
-        self.assertIn("half-life 26.8 h", note)
-        self.assertIn("values of Ho-166", note)
-        self.assertIn("values of Re-188", DG.physicsNote(10.8, 17.0))
+        self.assertEqual(DG.physicsNote(15.87, 26.8), "")               # Ho-166: supported, see test_holmium
+        self.assertEqual(DG.physicsNote(15.87), "")
+        note = DG.physicsNote(10.8, 17.0)
+        self.assertIn("conversion factor 10.8 J/GBq (Y-90: 49.67)", note)
+        self.assertIn("half-life 17 h", note)
+        self.assertIn("values of Re-188", note)
         self.assertIn("conversion factor of Ho-166 with the half-life of Re-188", DG.physicsNote(15.87, 17.0))
         self.assertIn("no isotope known", DG.physicsNote(30.0))
         self.assertIn("half-life 30 h", DG.physicsNote(49.67, 30.0))
-        issues = DG.doseChecks([], DG.GLASS, conversionFactor=15.87, halfLifeHours=26.8)
+        issues = DG.doseChecks([], DG.GLASS, conversionFactor=10.8, halfLifeHours=17.0)
         self.assertIn("Non-default physics", texts(issues))
         self.assertEqual(texts(DG.doseChecks([], DG.GLASS, conversionFactor=49.67, halfLifeHours=64.2)), "")
+
+    def test_holmium(self):
+        """Ho-166 physics: no 'non-default' warning, an info note, the Y-90 glass / resin thresholds skipped, the lung
+        limit still checked; a Ho-166 factor with another half-life is still flagged."""
+        segments = [seg("T1", "tumor", 50.0), seg("Normal", "normal", 120.0)]
+        issues = DG.doseChecks(segments, DG.GLASS, conversionFactor=15.87, halfLifeHours=26.8,
+                               lungDosesGy=[("Lungs", 35.0)])
+        text = texts(issues)
+        self.assertNotIn("Non-default physics", text)
+        self.assertIn("Ho-166 physics", texts(issues, W.SEVERITY_INFO))
+        self.assertNotIn("Low tumour dose", text)
+        self.assertNotIn("High normal tissue dose", text)
+        self.assertIn("High lung dose", text)
+        self.assertIn("Ho-166 physics", texts(DG.doseChecks([], DG.RESIN, conversionFactor=15.87),
+                                              W.SEVERITY_INFO))   # relative mode
+        self.assertIn("conversion factor of Ho-166 with the half-life of Re-188",
+                      texts(DG.doseChecks([], DG.GLASS, conversionFactor=15.87, halfLifeHours=17.0)))
 
     def test_long_lists_are_shortened(self):
         tumours = [seg(f"T{i}", "tumor", 10.0) for i in range(10)]

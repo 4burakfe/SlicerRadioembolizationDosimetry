@@ -55,6 +55,23 @@ class ClassificationTest(unittest.TestCase):
         self.assertEqual(R.scenarioForType(R.TYPE_MAA_SPECT), R.SCENARIO_PRE)
         self.assertEqual(R.scenarioForType(R.TYPE_Y90_PET), R.SCENARIO_POST)
 
+    def test_holmium(self):
+        self.assertEqual(R.guessType(vol("a", "Ho166 scout SPECT")), R.TYPE_HO166_SCOUT)
+        self.assertEqual(R.guessType(vol("a", "SPECT holmium liver")), R.TYPE_HO166_SPECT)
+        self.assertFalse(R.modeAllowed(R.TYPE_HO166_SCOUT, R.MODE_ABSOLUTE))
+        self.assertTrue(R.modeAllowed(R.TYPE_HO166_SPECT, R.MODE_ABSOLUTE))
+        self.assertEqual(R.scenarioForType(R.TYPE_HO166_SCOUT), R.SCENARIO_PRE)
+        self.assertEqual(R.scenarioForType(R.TYPE_HO166_SPECT), R.SCENARIO_POST)
+        # therapy radionuclide: image type, then DICOM half-life, then names; MAA does not tell (default Y-90)
+        self.assertEqual(R.therapyNuclide(R.TYPE_HO166_SCOUT), R.NUCLIDE_HO166)
+        self.assertEqual(R.therapyNuclide(R.TYPE_Y90_PET), R.NUCLIDE_Y90)
+        self.assertEqual(R.therapyNuclide(R.TYPE_MAA_SPECT, 96566.0, "Ho-166"), "")
+        self.assertEqual(R.therapyNuclide(None, 26.8 * 3600), R.NUCLIDE_HO166)
+        self.assertEqual(R.therapyNuclide(None, 64.1 * 3600), R.NUCLIDE_Y90)
+        self.assertEqual(R.therapyNuclide(None, None, "^166^Holmium"), R.NUCLIDE_HO166)
+        self.assertEqual(R.therapyNuclide(None, None, "Yttrium-90"), R.NUCLIDE_Y90)
+        self.assertEqual(R.therapyNuclide(None, 21624.0, "Tc-99m MAA"), "")
+
     def test_dicomDateTime(self):
         self.assertEqual(R.dicomDateTime("20260301", "101502.123"), "2026-03-01T10:15:02")
         self.assertEqual(R.dicomDateTime("2026", "10"), "")

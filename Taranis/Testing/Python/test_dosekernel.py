@@ -49,7 +49,36 @@ class KernelDataTest(unittest.TestCase):
 
     def test_unknown_nuclide(self):
         with self.assertRaises(ValueError):
-            DK.kernelPath("Ho-166")
+            DK.kernelPath("Re-188")
+
+    def test_ho166_kernel_files(self):
+        """Ho-166 ground state: beta + internal conversion / Auger electron files summed, the photon file skipped."""
+        paths = DK.kernelPaths(DK.NUCLIDE_HO166)
+        names = sorted(os.path.basename(p).lower() for p in paths)
+        self.assertEqual(names, ["166ho_26.80h_beta.io_processed.csv", "166ho_26.824h_electron.io_processed.csv"])
+        shells = DK.loadKernelShells(paths)
+        self.assertEqual(shells["name"], "166HO_26.80H")
+        self.assertAlmostEqual(shells["totalEnergyMeV"], 0.6937, places=3)   # 0.665 beta + 0.029 CE / Auger
+        self.assertEqual(len(shells["energyMeV"]), 110)
+        within = shells["energyMeV"].sum() / shells["totalEnergyMeV"]
+        self.assertGreater(within, 0.995)                                    # maximum beta range ~8.7 mm
+        # electron energy vs the conversion factor of the Ho-166 microsphere studies (15.87 J/GBq): within 3 %
+        joules = 1e9 * 26.824 * 3600 / np.log(2) * shells["totalEnergyMeV"] * 1.602176634e-13
+        self.assertLess(abs(joules - DG.HO166_CONVERSION_FACTOR) / DG.HO166_CONVERSION_FACTOR, 0.03)
+        kernel, info = DK.kernelForSpacing((4.42, 4.42, 4.42), DK.NUCLIDE_HO166, samples=FAST)
+        y90, _ = DK.kernelForSpacing((4.42, 4.42, 4.42), DK.NUCLIDE_Y90, samples=FAST)
+        self.assertAlmostEqual(kernel.sum(), 1.0, places=12)
+        self.assertGreater(info["selfFraction"], y90[3, 3, 3])               # shorter range than Y-90
+        self.assertEqual(len(info["kernelFiles"]), 2)
+
+    def test_emission_types(self):
+        self.assertTrue(DK.isElectronEmission("beta"))
+        self.assertTrue(DK.isElectronEmission("electron"))
+        self.assertTrue(DK.isElectronEmission("Auger"))
+        self.assertFalse(DK.isElectronEmission("gamma"))
+        self.assertFalse(DK.isElectronEmission("X"))
+        with self.assertRaises(ValueError):
+            DK.isElectronEmission("alpha")
 
 
 class KernelTest(unittest.TestCase):

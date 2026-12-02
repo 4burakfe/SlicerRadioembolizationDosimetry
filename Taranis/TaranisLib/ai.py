@@ -573,9 +573,45 @@ def _normalName(text):
     return str(text).lower().replace("_", " ").replace("-", " ").strip()
 
 
-def runTotalSegmentator(inputVolume, structure, isMRI, forceCPU=False):
+TOTALSEG_QUALITY_FULL = "full"
+TOTALSEG_QUALITY_FAST = "fast"
+TOTALSEG_QUALITY_FASTEST = "fastest"
+TOTALSEG_QUALITY_LABELS = {TOTALSEG_QUALITY_FULL: "Full (1.5 mm, slowest)",
+                           TOTALSEG_QUALITY_FAST: "Fast (3 mm)",
+                           TOTALSEG_QUALITY_FASTEST: "Fastest (6 mm)"}
+TOTALSEG_FAST_TASKS = ("total", "total_mr")   # the other tasks (e.g. liver lesions) have no lower resolution model
+
+
+def _totalSegmentatorParameters():
+    try:
+        import inspect
+        from TotalSegmentator import TotalSegmentatorLogic
+        return inspect.signature(TotalSegmentatorLogic().process).parameters
+    except Exception:
+        return {}
+
+
+def totalSegmentatorQualities():
+    """Qualities the installed TotalSegmentator extension offers, best first."""
+    parameters = _totalSegmentatorParameters()
+    qualities = [TOTALSEG_QUALITY_FULL]
+    if "fast" in parameters:
+        qualities.append(TOTALSEG_QUALITY_FAST)
+    if "fastest" in parameters:
+        qualities.append(TOTALSEG_QUALITY_FASTEST)
+    return qualities
+
+
+def totalSegmentatorSupportsQuality(structure, isMRI):
+    """False for tasks that only have the full resolution model (liver lesions)."""
+    task = TOTALSEG_STRUCTURES[structure]["MR" if isMRI else "CT"][0]
+    return task in TOTALSEG_FAST_TASKS
+
+
+def runTotalSegmentator(inputVolume, structure, isMRI, forceCPU=False, quality=TOTALSEG_QUALITY_FULL):
     """Run TotalSegmentator for one structure (liver, lungs or liver tumours on CT or MRI). Returns (label map
-    node, message) like runModel."""
+    node, message) like runModel. quality: full (1.5 mm), fast (3 mm) or fastest (6 mm); tasks without lower
+    resolution models always run at full quality."""
     if not totalSegmentatorAvailable():
         raise RuntimeError("The TotalSegmentator extension is not installed (Extensions Manager: TotalSegmentator).")
     import inspect
@@ -588,8 +624,14 @@ def runTotalSegmentator(inputVolume, structure, isMRI, forceCPU=False):
         kwargs["subset"] = classes
     if "cpu" in parameters:
         kwargs["cpu"] = bool(forceCPU)
+    if task not in TOTALSEG_FAST_TASKS:
+        quality = TOTALSEG_QUALITY_FULL
     if "fast" in parameters:
-        kwargs["fast"] = False
+        kwargs["fast"] = quality == TOTALSEG_QUALITY_FAST
+    if "fastest" in parameters:
+        kwargs["fastest"] = quality == TOTALSEG_QUALITY_FASTEST
+    elif quality == TOTALSEG_QUALITY_FASTEST and "fast" in parameters:
+        kwargs["fast"] = True
     output = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", "Taranis TotalSegmentator")
     try:
         start = time.time()
@@ -614,7 +656,7 @@ def runTotalSegmentator(inputVolume, structure, isMRI, forceCPU=False):
                 return None, f"TotalSegmentator ({task}): no liver lesion found ({elapsed:.0f} s)."
             raise ValueError(f"TotalSegmentator did not return {', '.join(classes)}.")
         labelmap = mergedLabelmap(output, found, "TotalSegmentator result")
-        return labelmap, f"TotalSegmentator ({task}): done in {elapsed:.0f} s."
+        return labelmap, f"TotalSegmentator ({task}, {TOTALSEG_QUALITY_LABELS[quality].split(' (')[0].lower()} quality): done in {elapsed:.0f} s."
     finally:
         if output.GetScene() is not None:
             slicer.mrmlScene.RemoveNode(output)

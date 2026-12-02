@@ -40,6 +40,9 @@ set(MODULE_PYTHON_RESOURCES
   Resources/Images/logo.png
   Resources/Castor/handoff.json
   Resources/DoseKernels/90Y_64.10H_beta.io_processed.csv
+  Resources/DoseKernels/166HO_26.80H_beta.io_processed.csv
+  Resources/DoseKernels/166HO_26.824H_electron.io_processed.csv
+  Resources/DoseKernels/README.md
   )
 
 #-----------------------------------------------------------------------------

@@ -301,6 +301,7 @@ class CaseSnapshot:
     lsfOutdated: bool = False           # its inputs (image, lung / liver segments) changed since
     lsfIssues: list = dataclasses.field(default_factory=list)   # [(severity, text)] stored with the calculation
     plannedActivityGBq: float = None
+    conversionFactor: float = None      # J/GBq of the therapy radionuclide (None: Y-90)
     dosimetryResultsModule: str = ""
     dosimetryOutdated: bool = False
     dosimetryChecks: list = dataclasses.field(default_factory=list)   # [(severity, text)] of the last calculation
@@ -340,7 +341,8 @@ def evaluateData(s):
         return StepStatus(STATE_NOT_STARTED, "No images assigned yet.",
                           [Issue(SEVERITY_ERROR, "Assign the dosimetry image and an anatomical image.")])
     if dosimetry is None:
-        issues.append(Issue(SEVERITY_ERROR, "No dosimetry image (MAA SPECT, Y-90 SPECT or Y-90 PET)."))
+        issues.append(Issue(SEVERITY_ERROR, "No dosimetry image (MAA SPECT, Y-90 SPECT, Y-90 PET or Ho-166 "
+                                            "SPECT)."))
     else:
         imageType = s.dosimetryType
         if not imageType:
@@ -678,7 +680,7 @@ def lungDose(s):
     if s.plannedActivityGBq is None or s.lsfValue is None:
         return None
     mass = s.lsfLungMassG or DEFAULT_LUNG_MASS_G
-    return Y90_GY_KG_PER_GBQ * s.plannedActivityGBq * (s.lsfValue / 100.0) / (mass / 1000.0)
+    return (s.conversionFactor or Y90_GY_KG_PER_GBQ) * s.plannedActivityGBq * (s.lsfValue / 100.0) / (mass / 1000.0)
 
 
 def evaluateLsf(s):

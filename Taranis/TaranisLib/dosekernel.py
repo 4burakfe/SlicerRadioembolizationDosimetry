@@ -5,7 +5,8 @@ spreads it to the neighbouring voxels as the beta particles do: the LDM dose map
 where K[offset] is the fraction of the energy emitted in a voxel that is absorbed in the voxel at that offset.
 
 The kernel is built for the image's own voxel size (anisotropic voxels are fine, the image is never resampled) from a
-radionuclide dose point kernel in water, by Monte Carlo sampling:
+radionuclide dose point kernel in water (the sum of its electron emissions: beta, internal conversion and Auger
+electrons; photons are left out, they carry a few % of the energy and deposit it far away), by Monte Carlo sampling:
   1. a random decay position, uniform inside the source voxel,
   2. a distance drawn from the energy deposited in each spherical shell of the dose point kernel (uniform in volume
      inside the shell),
@@ -38,18 +39,36 @@ METHOD_SHORT_LABELS = {METHOD_LDM: "LDM", METHOD_VOXEL_S: "Voxel S (experimental
 # -- Radionuclides with a kernel ----------------------------------------------------------------------------------------
 
 NUCLIDE_Y90 = "Y-90"
+NUCLIDE_HO166 = "Ho-166"
 KERNEL_FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Resources", "DoseKernels")
-# label, physics locked while the voxel S method is used (the Y-90 defaults of the modules), kernel file and emission
+# Therapy radionuclides: label, physics of the dose calculation (conversion factor and half-life, used by both methods
+# and locked while the voxel S method is used), the kernel files (Graves et al. format, one per emission type; their
+# electron emissions are summed) and a description of the emissions.
+#   kernelFiles: explicit file names; kernelPattern: regular expression (case-insensitive) of the nuclide's file names
+#   in KERNEL_FOLDER, e.g. 166HO_26.80H_beta and 166HO_26.824H_electron (photon files are skipped).
 NUCLIDES = {
     NUCLIDE_Y90: {
         "label": "Y-90",
         "conversionFactor": DG.Y90_CONVERSION_FACTOR,   # J/GBq
         "halfLifeH": DG.Y90_HALF_LIFE_H,
-        "kernelFile": "90Y_64.10H_beta.io_processed.csv",
+        "kernelFiles": ["90Y_64.10H_beta.io_processed.csv"],
         "emission": "beta emission of the Y-90 ground state (T1/2 64.1 h)",
+    },
+    NUCLIDE_HO166: {
+        "label": "Ho-166",
+        "conversionFactor": DG.HO166_CONVERSION_FACTOR,  # J/GBq
+        "halfLifeH": DG.HO166_HALF_LIFE_H,
+        "kernelPattern": r"^166ho_26\.8\d*h_",            # ground state (26.8 h), not 166mHo (1200 y) or 185 us
+        "emission": "electron emissions (beta, internal conversion and Auger electrons) of the Ho-166 ground state "
+                    "(T1/2 26.8 h)",
     },
 }
 DEFAULT_NUCLIDE = NUCLIDE_Y90
+# Emission types of the kernel files (file name token after the half-life, or the first line): electrons are summed,
+# photons are skipped (see the module docstring). Anything else stops the calculation, so no file is silently lost.
+ELECTRON_EMISSIONS = ("beta", "betaminus", "beta-", "electron", "electrons", "ie", "ce", "ic", "ice", "auger",
+                      "conversion", "internalconversion")
+PHOTON_EMISSIONS = ("gamma", "x", "xray", "x-ray", "photon", "photons", "annihilation", "brems", "bremsstrahlung")
 
 KERNEL_REFERENCE = ("Graves SA, Flynn RT, Hyer DE. Dose point kernels for 2,174 radionuclides. Med Phys. "
                     "2019;46(11):5284-5293. doi:10.1002/mp.13789. PMCID: PMC7685392.")
@@ -65,27 +84,85 @@ DENSITY_REFERENCES = [
     "Tiwari A, et al. The impact of tissue type and density on dose point kernels for patient-specific voxel-wise "
     "dosimetry: a Monte Carlo investigation. Radiat Res. 2020;193(6):531.",
 ]
+KERNEL_LICENSE = ("Kernel data licence: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); summed over the "
+                  "electron emissions and sampled on the image voxel grid by Taranis.")
 
 # -- Kernel construction ------------------------------------------------------------------------------------------------
 
 KERNEL_SAMPLES = 4_000_000     # simulated decays per kernel: largest weight error about 1e-4 (0.01 % of the energy)
 KERNEL_SEED = 5284             # fixed: the same voxel size always gives the same kernel (reproducible reports)
-KERNEL_RADIUS_MM = 11.0        # Y-90 beta: 99.6 % of the energy within 11 mm, the rest is a bremsstrahlung tail
+KERNEL_RADIUS_MM = 11.0        # Y-90 beta: 99.6 % of the energy within 11 mm (Ho-166: maximum beta range ~8.7 mm)
 KERNEL_BATCH = 500_000         # samples per batch (memory)
 
 
-def kernelPath(nuclide=DEFAULT_NUCLIDE):
+def _emissionOf(path, firstLine=""):
+    """Emission type of a kernel file: the file name token after the half-life ('90Y_64.10H_beta...' -> 'beta'),
+    else the word before 'per decay' on its first line."""
+    stem = os.path.basename(path).split(".io_processed")[0].split(".csv")[0]
+    parts = stem.split("_")
+    if len(parts) >= 3:
+        return "_".join(parts[2:]).strip().lower()
+    match = re.search(r",\s*([A-Za-z -]+?)\s+per decay", firstLine or "")
+    return match.group(1).strip().lower() if match else ""
+
+
+def isElectronEmission(emission):
+    """True for electron emissions (summed into the kernel), False for photons (skipped); ValueError otherwise."""
+    key = (emission or "").lower().replace(" ", "").replace("_", "")
+    if key in PHOTON_EMISSIONS or key.startswith(("gamma", "xray", "photon")):
+        return False
+    if key in ELECTRON_EMISSIONS or key.startswith(("beta", "auger", "ie", "ce", "conversion", "electron")):
+        return True
+    raise ValueError(f"Unknown emission type '{emission}' of a dose point kernel file: name it as beta, IE / CE "
+                     "(internal conversion), Auger (electrons) or gamma / X (photons, not used).")
+
+
+def kernelPaths(nuclide=DEFAULT_NUCLIDE):
+    """Kernel files of the radionuclide's electron emissions (ValueError if the radionuclide or its files are
+    missing)."""
     if nuclide not in NUCLIDES:
         raise ValueError(f"No dose point kernel for '{nuclide}'. Available: {', '.join(NUCLIDES)}.")
-    return os.path.join(KERNEL_FOLDER, NUCLIDES[nuclide]["kernelFile"])
+    properties = NUCLIDES[nuclide]
+    if properties.get("kernelFiles"):
+        paths = [os.path.join(KERNEL_FOLDER, name) for name in properties["kernelFiles"]]
+        missing = [os.path.basename(p) for p in paths if not os.path.isfile(p)]
+        if missing:
+            raise ValueError(f"Dose point kernel file(s) of {properties['label']} not found in {KERNEL_FOLDER}: "
+                             + ", ".join(missing) + ".")
+        return paths
+    pattern = re.compile(properties.get("kernelPattern", "$^"), re.IGNORECASE)
+    try:
+        names = sorted(os.listdir(KERNEL_FOLDER))
+    except OSError:
+        names = []
+    found = [os.path.join(KERNEL_FOLDER, n) for n in names if pattern.search(n) and n.lower().endswith(".csv")]
+    paths = [p for p in found if isElectronEmission(_emissionOf(p, _firstLine(p)))]
+    if not paths:
+        raise ValueError(f"No dose point kernel of {properties['label']}: put its electron emission files (beta, "
+                         f"internal conversion and Auger electrons) from {KERNEL_REFERENCE_SHORT} in {KERNEL_FOLDER}. "
+                         "Local deposition (LDM) works without them.")
+    return paths
 
 
-def loadKernelShells(path, maxRadiusMM=KERNEL_RADIUS_MM):
-    """Spherical shells of a dose point kernel file (Graves et al. format):
-        line 1: '<nuclide>,<emission> per decay = <yield>'
-        line 2: column names; then rows: outer radius of the shell (cm), energy deposited per emission (MeV), ...
-    Returns {"rInnerMM", "rOuterMM", "energyMeV" (per decay, shells up to maxRadiusMM), "totalEnergyMeV" (per decay,
-    whole file), "yieldPerDecay", "name"}."""
+def kernelPath(nuclide=DEFAULT_NUCLIDE):
+    """First kernel file of the radionuclide (see kernelPaths)."""
+    return kernelPaths(nuclide)[0]
+
+
+def kernelAvailable(nuclide=DEFAULT_NUCLIDE):
+    try:
+        return bool(kernelPaths(nuclide))
+    except ValueError:
+        return False
+
+
+def _firstLine(path):
+    with open(path, "r", encoding="utf-8-sig") as f:
+        return f.readline().strip()
+
+
+def _loadKernelFile(path):
+    """(name, yield per decay, outer radii mm, energy per decay MeV) of one kernel file."""
     with open(path, "r", encoding="utf-8-sig") as f:
         first = f.readline().strip()
         f.readline()  # column names
@@ -96,14 +173,48 @@ def loadKernelShells(path, maxRadiusMM=KERNEL_RADIUS_MM):
         raise ValueError(f"Unexpected first line in the kernel file {os.path.basename(path)}: '{first}'.")
     yieldPerDecay = float(match.group(1))
     data = np.array([[float(r[0]), float(r[1])] for r in rows], dtype=np.float64)
+    if data.size == 0:
+        raise ValueError(f"The kernel file {os.path.basename(path)} has no shells.")
     rOuterMM = data[:, 0] * 10.0
     energy = data[:, 1] * yieldPerDecay
-    if rOuterMM.size == 0 or np.any(np.diff(rOuterMM) <= 0) or rOuterMM[0] <= 0 or np.any(energy < 0):
+    if np.any(np.diff(rOuterMM) <= 0) or rOuterMM[0] <= 0 or np.any(energy < 0):
         raise ValueError(f"The kernel file {os.path.basename(path)} has invalid shells.")
+    return name, yieldPerDecay, rOuterMM, energy
+
+
+def loadKernelShells(paths, maxRadiusMM=KERNEL_RADIUS_MM):
+    """Spherical shells of a dose point kernel: one file or the sum of several (the electron emissions of a
+    radionuclide, which share the same shells). Graves et al. format:
+        line 1: '<nuclide>,<emission> per decay = <yield>'
+        line 2: column names; then rows: outer radius of the shell (cm), energy deposited per emission (MeV), ...
+    Returns {"rInnerMM", "rOuterMM", "energyMeV" (per decay, shells up to maxRadiusMM), "totalEnergyMeV" (per decay,
+    all shells), "yieldPerDecay" (sum over the files), "name", "files", "emissions" [(emission, yield, MeV/decay)]}."""
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    if not paths:
+        raise ValueError("No dose point kernel file.")
+    names, emissions, rOuterMM, energy, totalYield = [], [], None, None, 0.0
+    for path in paths:
+        name, yieldPerDecay, radii, fileEnergy = _loadKernelFile(path)
+        if rOuterMM is None:
+            rOuterMM, energy = radii, fileEnergy.copy()
+        else:
+            if radii.shape != rOuterMM.shape or not np.allclose(radii, rOuterMM, rtol=1e-6, atol=1e-9):
+                raise ValueError(f"The kernel file {os.path.basename(path)} does not have the shells of "
+                                 f"{os.path.basename(paths[0])}.")
+            energy = energy + fileEnergy
+        nuclideName = name.split("_")[0].upper()   # '166HO_26.80H' and '166HO_26.824H': the same radionuclide
+        if nuclideName not in [n.split("_")[0].upper() for n in names]:
+            names.append(name)
+        totalYield += yieldPerDecay
+        emissions.append((_emissionOf(path, _firstLine(path)) or "?", yieldPerDecay, float(fileEnergy.sum())))
+    if len(names) > 1:
+        raise ValueError("The kernel files are of different radionuclides: " + ", ".join(names) + ".")
     rInnerMM = np.concatenate([[0.0], rOuterMM[:-1]])
     keep = rOuterMM <= maxRadiusMM + 1e-9
     return {"rInnerMM": rInnerMM[keep], "rOuterMM": rOuterMM[keep], "energyMeV": energy[keep],
-            "totalEnergyMeV": float(energy.sum()), "yieldPerDecay": yieldPerDecay, "name": name}
+            "totalEnergyMeV": float(energy.sum()), "yieldPerDecay": totalYield, "name": names[0],
+            "files": [os.path.basename(p) for p in paths], "emissions": emissions}
 
 
 def buildVoxelKernel(spacingZYX, shells, samples=KERNEL_SAMPLES, seed=KERNEL_SEED, batch=KERNEL_BATCH):
@@ -158,10 +269,12 @@ def kernelForSpacing(spacingXYZ, nuclide=DEFAULT_NUCLIDE, densityGPerML=1.0, sam
     divided by that voxel's own mass (rho x volume) when the dose is calculated."""
     if not (densityGPerML > 0 and np.isfinite(densityGPerML)):
         raise ValueError(f"Invalid tissue density {densityGPerML} g/mL.")
-    shells = loadKernelShells(kernelPath(nuclide))
+    shells = loadKernelShells(kernelPaths(nuclide))
     scaledZYX = tuple(float(s) * densityGPerML for s in spacingXYZ)[::-1]
     kernel, info = buildVoxelKernel(scaledZYX, shells, samples=samples, seed=seed)
     info["nuclide"] = nuclide
+    info["kernelFiles"] = list(shells.get("files", ()))
+    info["kernelEnergyMeV"] = shells["totalEnergyMeV"]
     info["densityGPerML"] = float(densityGPerML)
     info["waterSpacingZYX"] = info["spacingZYX"]   # the voxel size in water-equivalent mm (spacing x density)
     info["spacingZYX"] = tuple(float(s) for s in spacingXYZ)[::-1]
@@ -254,17 +367,19 @@ def meanInMask(doseArray, mask):
 LDM_DESCRIPTION = (
     "Local deposition method (LDM): all the decay energy of a voxel is absorbed in that same voxel, "
     "dose = activity concentration x conversion factor / density. Standard in clinical practice and the basis of "
-    "the published dose thresholds; the beta range (Y-90: mean about 2.5 mm, maximum about 11 mm) is ignored, "
+    "the published dose thresholds; the beta range (Y-90: mean about 2.5 mm, maximum about 11 mm; Ho-166: maximum "
+    "about 8.7 mm) is ignored, "
     "which is reasonable because the SPECT/PET blur is usually wider.")
 
 
 def voxelSDescription(nuclide=DEFAULT_NUCLIDE, samples=KERNEL_SAMPLES, radiusMM=KERNEL_RADIUS_MM):
     label = NUCLIDES.get(nuclide, {}).get("label", nuclide)
+    emission = NUCLIDES.get(nuclide, {}).get("emission", "electron emissions")
     return (
         f"Voxel S value / dose point kernel method (EXPERIMENTAL): the LDM dose map is convolved with a 3D kernel "
-        f"that spreads the energy of each voxel to its neighbours, as the {label} beta particles do. The kernel is "
+        f"that spreads the energy of each voxel to its neighbours, as the {label} electrons do. The kernel is "
         f"built at every calculation for the image's own voxel size (anisotropic voxels supported, the image is not "
-        f"resampled) from the {label} dose point kernel in water: {samples:,} simulated decays at random positions "
+        f"resampled) from the {label} dose point kernel in water ({emission}; photons not included): {samples:,} simulated decays at random positions "
         f"in one voxel, the distance drawn from the energy deposited in each 0.1 mm shell, a random direction; fixed "
         f"random seed (reproducible), mirror-averaged, truncated at {radiusMM:g} mm (in water) and normalised to 1 "
         f"(total energy as in LDM). Density: electron ranges are inversely proportional to the density, so the kernel "
@@ -282,7 +397,8 @@ VOXEL_S_WARNINGS = [
     "noise, breathing and spill-over from the liver dome.",
     "Patient-relative mode: energy spreads up to about 11 mm beyond the perfused volumes, so their mean doses are "
     "lower than with LDM / the partition model, most in small (e.g. segmental) volumes.",
-    "Voxel S does not correct the SPECT/PET blur (partial volume effect), which is usually wider than the beta range.",
+    "Voxel S does not correct the SPECT/PET blur (partial volume effect), which is usually wider than the electron "
+    "range.",
 ]
 
 
@@ -298,7 +414,7 @@ def methodDescriptionHtml(method, nuclide=DEFAULT_NUCLIDE):
     density = "".join(f"<br>&bull; {_html(r)}" for r in DENSITY_REFERENCES)
     return (f"{_html(voxelSDescription(nuclide))}"
             f"<ul style='margin-top:4px; margin-bottom:4px; color:#d97706;'>{items}</ul>"
-            f"<i>Kernel data: {_html(KERNEL_REFERENCE)}<br>Density scaling and correction:{density}</i>")
+            f"<i>Kernel data: {_html(KERNEL_REFERENCE)} ({_html(KERNEL_LICENSE)})<br>Density scaling and correction:{density}</i>")
 
 
 def reportParameters(method, nuclide=DEFAULT_NUCLIDE, info=None):
@@ -306,7 +422,9 @@ def reportParameters(method, nuclide=DEFAULT_NUCLIDE, info=None):
     rows = [("Dose calculation method", METHOD_LABELS.get(method, method))]
     if method == METHOD_VOXEL_S:
         label = NUCLIDES.get(nuclide, {}).get("label", nuclide)
-        rows.append(("Dose point kernel", f"{label} beta, water ({KERNEL_REFERENCE_SHORT})"))
+        files = ", ".join((info or {}).get("kernelFiles", ()))
+        rows.append(("Dose point kernel", f"{label} electrons, water ({KERNEL_REFERENCE_SHORT}"
+                                          + (f": {files}" if files else "") + ", CC BY 4.0)"))
         if info:
             rows.append(("Voxel S kernel", _kernelText(info)))
             if info.get("localDepositionVoxels"):
@@ -320,7 +438,9 @@ def _kernelText(info):
     return (f"{x} x {y} x {z} voxels (x, y, z) for {sx:.2f} x {sy:.2f} x {sz:.2f} mm voxels, density "
             f"{info.get('densityGPerML', 1.0):.2f} g/mL, radius {info['radiusMM']:.1f} mm "
             f"({100 * info['energyWithinRadius']:.1f}% of the energy, normalised to 1), {info['samples']:,} Monte Carlo "
-            f"samples, seed {info['seed']}, {100 * info['selfFraction']:.1f}% of the energy kept in the source voxel")
+            f"samples, seed {info['seed']}, {100 * info['selfFraction']:.1f}% of the energy kept in the source voxel"
+            + (f", {info['kernelEnergyMeV']:.4f} MeV per decay in the kernel data" if info.get("kernelEnergyMeV")
+               else ""))
 
 
 def reportLines(method, nuclide=DEFAULT_NUCLIDE):
@@ -328,5 +448,5 @@ def reportLines(method, nuclide=DEFAULT_NUCLIDE):
     if method != METHOD_VOXEL_S:
         return [LDM_DESCRIPTION]
     return ([voxelSDescription(nuclide)] + [f"Caution: {w}" for w in VOXEL_S_WARNINGS]
-            + [f"Kernel data: {KERNEL_REFERENCE}"]
+            + [f"Kernel data: {KERNEL_REFERENCE}", KERNEL_LICENSE]
             + [f"Density scaling and correction: {r}" for r in DENSITY_REFERENCES])

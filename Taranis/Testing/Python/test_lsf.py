@@ -56,6 +56,7 @@ class LsfTest(unittest.TestCase):
         # 2 GBq, LSF 10 %, 1 kg -> 9.934 Gy
         self.assertAlmostEqual(L.lungDoseGy(2.0, 10.0, 1000.0), 49.67 * 0.2)
         self.assertIsNone(L.lungDoseGy(0, 10.0, 1000.0))
+        self.assertAlmostEqual(L.lungDoseGy(2.0, 10.0, 1000.0, 15.87), 15.87 * 0.2)   # Ho-166
         self.assertAlmostEqual(L.lungDosePerGBq(10.0, 500.0), 49.67 * 0.2)
 
     def test_issues(self):

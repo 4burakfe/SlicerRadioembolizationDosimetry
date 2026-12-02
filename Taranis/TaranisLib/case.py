@@ -22,7 +22,7 @@ P_CREATED = "Created"
 P_MODE = "Mode"
 P_MICROSPHERES = "Microspheres"
 P_DOSE_METHOD = "DoseMethod"                         # dosekernel.METHOD_LDM / METHOD_VOXEL_S (experimental)
-P_DOSE_NUCLIDE = "DoseNuclide"                       # radionuclide of the voxel S kernel (Y-90)
+P_DOSE_NUCLIDE = "DoseNuclide"                       # therapy radionuclide (Y-90 / Ho-166); "" = from the image
 P_TREATMENT_DATETIME = "TreatmentDateTime"
 P_CURRENT_STEP = "CurrentStep"
 P_LSF_VALUE = "LSF.Value"
@@ -31,7 +31,7 @@ P_LSF_LUNG_MASS = "LSF.LungMassG"
 P_LSF_SKIPPED = "LSF.Skipped"
 P_LSF_DETAILS = "LSF.Details"                        # JSON of an image-based calculation (+ inputs key)
 P_LSF_ISSUES = "LSF.Issues"                          # JSON [[severity, text]] of that calculation
-P_PLANNED_ACTIVITY = "Activity.GBq"                  # planned / administered Y-90 activity (lung dose)
+P_PLANNED_ACTIVITY = "Activity.GBq"                  # planned / administered activity (lung dose)
 P_REGISTRATION_SKIPPED = "Registration.Skipped"
 P_REGISTRATION_CHECKED = "Registration.Checked."     # + job key
 P_SEGMENT_GEOMETRY = "Segmentation.GeometryCheck"   # JSON {"key": segments key, "issues": [[severity, text]]}
@@ -183,8 +183,35 @@ class TaranisCase:
 
     @property
     def doseNuclide(self):
-        nuclide = self.param(P_DOSE_NUCLIDE, DK.DEFAULT_NUCLIDE)
-        return nuclide if nuclide in DK.NUCLIDES else DK.DEFAULT_NUCLIDE
+        """Therapy radionuclide: the user's choice, else the one of the dosimetry image (detectedNuclide), else
+        Y-90."""
+        nuclide = self.param(P_DOSE_NUCLIDE, "")
+        if nuclide in DK.NUCLIDES:
+            return nuclide
+        return self.detectedNuclide() or DK.DEFAULT_NUCLIDE
+
+    @property
+    def doseNuclideIsAuto(self):
+        return self.param(P_DOSE_NUCLIDE, "") not in DK.NUCLIDES
+
+    def detectedNuclide(self):
+        """Therapy radionuclide of the dosimetry image (its type, DICOM half-life or names), or ""."""
+        node = self.roleNode(R.ROLE_DOSIMETRY)
+        if node is None:
+            return ""
+        try:
+            info = volumeInfo(node)
+        except Exception as e:
+            logging.warning(f"Taranis: could not read the radionuclide of '{node.GetName()}': {e}")
+            info = R.VolumeInfo(nodeID=node.GetID())
+        nuclide = R.therapyNuclide(self.roleType(R.ROLE_DOSIMETRY), info.radionuclideHalfLife,
+                                   f"{info.radionuclide} {info.radiopharmaceutical} {node.GetName()} "
+                                   f"{getattr(info, 'seriesDescription', '') or ''}")
+        return nuclide if nuclide in DK.NUCLIDES else ""
+
+    def conversionFactor(self):
+        """J/GBq of the therapy radionuclide (lung dose of the LSF step)."""
+        return DK.NUCLIDES[self.doseNuclide]["conversionFactor"]
 
     def lsfValue(self):
         text = self.param(P_LSF_VALUE)

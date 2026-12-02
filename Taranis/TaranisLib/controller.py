@@ -450,6 +450,7 @@ def buildSnapshot(case, updateBookkeeping=True):
     s.lsfSkipped = case.flag(P_LSF_SKIPPED)
     s.lsfLungMassG = case.lungMassG()
     s.plannedActivityGBq = case.plannedActivityGBq()
+    s.conversionFactor = case.conversionFactor()
     if s.lsfValue is not None and case.param(P_LSF_DETAILS):
         from .lsf import inputsKey
         try:

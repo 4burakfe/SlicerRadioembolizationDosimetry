@@ -74,15 +74,16 @@ def lungMassFromHU(huValues, voxelML):
     return float(density.sum() * voxelML)
 
 
-def lungDoseGy(activityGBq, lsfPercent, lungMassG):
-    """Estimated mean lung dose (Gy) of a Y-90 administration: A x LSF x 49.67 / lung mass (kg)."""
+def lungDoseGy(activityGBq, lsfPercent, lungMassG, conversionFactor=None):
+    """Estimated mean lung dose (Gy) of an administration: A x LSF x conversion factor (J/GBq; default Y-90, 49.67)
+    / lung mass (kg)."""
     if not activityGBq or activityGBq <= 0 or lsfPercent is None or not lungMassG or lungMassG <= 0:
         return None
-    return Y90_GY_KG_PER_GBQ * activityGBq * (lsfPercent / 100.0) / (lungMassG / 1000.0)
+    return (conversionFactor or Y90_GY_KG_PER_GBQ) * activityGBq * (lsfPercent / 100.0) / (lungMassG / 1000.0)
 
 
-def lungDosePerGBq(lsfPercent, lungMassG):
-    return lungDoseGy(1.0, lsfPercent, lungMassG)
+def lungDosePerGBq(lsfPercent, lungMassG, conversionFactor=None):
+    return lungDoseGy(1.0, lsfPercent, lungMassG, conversionFactor)
 
 
 def lsfIssues(result, lungSegmentML=None, lungMassNote=""):

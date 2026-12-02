@@ -24,12 +24,18 @@ OUTSIDE_PERFUSED_FRACTION = 0.20                     # whole-liver counts outsid
 VOXEL_S_OUTSIDE_WARNING_FRACTION = 0.10              # voxel S: beta energy deposited outside the perfused volumes
 MAX_NAMES = 6                                        # segment names listed in one message
 
-# Physics of the dose calculation: Taranis's defaults are Y-90 values; other isotopes only for reference / research
+# Physics of the dose calculation: Taranis's defaults are Y-90 values; Ho-166 is a supported therapy radionuclide
+# (selected from the dosimetry image or by the user); Re-188 only for reference / research
 Y90_CONVERSION_FACTOR = 49.67      # J/GBq (= Gy*kg/GBq), energy absorbed locally per GBq fully decayed
 Y90_HALF_LIFE_H = 64.2
-# isotope: (conversion factor J/GBq, half-life h). Ho-166: 60 Gy for 3.78 GBq/kg (MIRD formula of the Ho-166
-# microsphere studies); Re-188: mean beta energy ~0.76 MeV, half-life 17.0 h.
-ISOTOPES = {"Y-90": (Y90_CONVERSION_FACTOR, Y90_HALF_LIFE_H), "Ho-166": (15.87, 26.8), "Re-188": (10.8, 17.0)}
+# Ho-166: 60 Gy for 3.78 GBq/kg (MIRD formula of the Ho-166 microsphere studies, e.g. HEPAR); the electron dose point
+# kernels of Graves et al. give 15.5 J/GBq (0.694 MeV per decay), the photons (~4 % of the energy) are not local.
+HO166_CONVERSION_FACTOR = 15.87
+HO166_HALF_LIFE_H = 26.8
+# isotope: (conversion factor J/GBq, half-life h). Re-188: mean beta energy ~0.76 MeV, half-life 17.0 h.
+ISOTOPES = {"Y-90": (Y90_CONVERSION_FACTOR, Y90_HALF_LIFE_H), "Ho-166": (HO166_CONVERSION_FACTOR, HO166_HALF_LIFE_H),
+            "Re-188": (10.8, 17.0)}
+SUPPORTED_ISOTOPES = ("Y-90", "Ho-166")   # therapy radionuclides of Taranis (radionuclide selector, voxel S kernels)
 PHYSICS_TOLERANCE = 0.01          # relative difference still counted as the same value
 
 
@@ -47,7 +53,10 @@ def isotopeFor(conversionFactor=None, halfLifeHours=None):
 
 
 def physicsNote(conversionFactor, halfLifeHours=None):
-    """Text when the conversion factor (and half-life, absolute mode) differ from Taranis's Y-90 defaults, or ""."""
+    """Text when the conversion factor (and half-life, absolute mode) differ from Taranis's Y-90 defaults, or "".
+    The values of a supported radionuclide other than Y-90 (Ho-166) give a short note instead (see holmiumNote)."""
+    if isotopeFor(conversionFactor, halfLifeHours) == "Ho-166":
+        return ""
     changed = []
     if not _matches(conversionFactor, Y90_CONVERSION_FACTOR):
         changed.append(f"conversion factor {conversionFactor:g} J/GBq (Y-90: {Y90_CONVERSION_FACTOR:g})")
@@ -65,6 +74,12 @@ def physicsNote(conversionFactor, halfLifeHours=None):
         what = "values of no isotope known to Taranis: check them"
     return ("Non-default physics: " + ", ".join(changed) + f" – {what}. The Y-90 defaults, microsphere types and "
             "dose-check thresholds (tumour, normal tissue, lung) may not apply.")
+
+
+def holmiumNote():
+    return ("Ho-166 physics (15.87 J/GBq, half-life 26.8 h). The tumour and normal-liver thresholds of these checks "
+            "are Y-90 glass / resin values and are not applied; use the Ho-166 microsphere limits (e.g. the HEPAR "
+            "studies: 60 Gy mean whole-liver dose). The lung dose limit is checked as for Y-90.")
 
 
 TUMOUR_ROLES = ("tumor", "viable")
@@ -155,6 +170,9 @@ def doseChecks(segments, microspheres=None, lsfPercent=None, lungDosesGy=(), ext
         note = physicsNote(conversionFactor, halfLifeHours)
         if note:
             issues.append((W.SEVERITY_WARNING, note))
+        if isotopeFor(conversionFactor, halfLifeHours) == "Ho-166":
+            issues.append((W.SEVERITY_INFO, holmiumNote()))
+            microspheres = None   # the glass / resin thresholds are Y-90 values
     device = MICROSPHERE_NAMES.get(microspheres, "")
 
     # Normal liver

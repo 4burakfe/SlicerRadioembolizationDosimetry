@@ -970,6 +970,11 @@ class LSFcalcWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def enter(self):
         allowNarrowPanel(self.parent)   # long names must not widen the panel
+        try:   # with Taranis: controls are never squeezed and form rows wrap in a narrow panel
+            from TaranisLib.widgets import tidyPanel
+            tidyPanel(self.parent)
+        except ImportError:
+            pass
         self.initializeParameterNode()
 
     def onSceneStartClose(self, caller, event):
@@ -977,6 +982,7 @@ class LSFcalcWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._observeSpectDisplay(None)
         self._candidate = None
         self._clearResults()
+        self.statusLabel.text = ""   # nothing of the previous patient stays shown
         self.setParameterNode(None)
 
     def onSceneEndClose(self, caller, event):

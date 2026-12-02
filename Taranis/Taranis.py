@@ -37,7 +37,7 @@ from TaranisLib import ai, segtools, memory
 from TaranisLib import views as V
 from TaranisLib import lsf as L
 from TaranisLib import timing
-from TaranisLib.widgets import allowNarrowPanel
+from TaranisLib.widgets import allowNarrowPanel, tidyPanel, ResponsiveRow
 from TaranisLib.case import _dicomHeader
 
 MODULE_VERSION = "0.1"
@@ -48,15 +48,31 @@ LSF_MODULE = "LSFcalc"
 PLANNING_MODULE = "CBCTPlanning"
 SAMPLE_DATA = [("RadioembolizationDosimetry2", "CT + Tc-99m MAA SPECT (patient-relative)"),
                ("RadioembolizationDosimetry1", "MRI + Y-90 PET (absolute)")]
+SETTING_TOTALSEG_QUALITY = "Taranis/TotalSegmentatorQuality"
+CORRECTION_PAIRS = [(R.ROLE_DOSIMETRY, R.ROLE_DOSIMETRY_ANATOMY), (R.ROLE_METABOLIC, R.ROLE_METABOLIC_ANATOMY)]
+DOCK_FONT_SCALE = 0.85   # text of the bottom panel relative to the application font
+DOCK_HEIGHT = 250   # px, first height of the bottom panel of the Segmentation step
 SETTING_PERFUSED_PERCENT = "Taranis/PerfusedUptakePercentOfMax"   # new key: default changed from 15 to 5 %
 DEFAULT_PERFUSED_PERCENT = 5.0   # empirical starting point (no derivation): adjust and review every result
 EDITOR_NODE_TAG = "TaranisSegmentEditor"
-EDITOR_HEIGHT = 750   # px, embedded Segment Editor in the Segmentation step
+EDITOR_TABLE_MIN_HEIGHT = 120   # px, segment list of the embedded Segment Editor (never squeezed away)
 TOTALSEG_LIVER = "totalseg_liver"
 TOTALSEG_LUNGS = "totalseg_lungs"
 TOTALSEG_TUMOR = "totalseg_tumor"
 FUNCTIONAL_ROLES = (R.ROLE_DOSIMETRY, R.ROLE_METABOLIC)   # SPECT/PET roles, always shown in inferno
 TOTALSEG_KEYS = {TOTALSEG_LIVER: W.SEGMENT_LIVER, TOTALSEG_LUNGS: W.SEGMENT_LUNGS, TOTALSEG_TUMOR: W.SEGMENT_TUMOR}
+TOTALSEG_DESCRIPTIONS = {
+    TOTALSEG_LIVER: "TotalSegmentator on a CT (task 'total') or an MRI (task 'total_mr'); needs the TotalSegmentator "
+                    "extension.",
+    TOTALSEG_LUNGS: "TotalSegmentator lungs (CT: the five lobes merged; MRI: left and right lung).",
+    TOTALSEG_TUMOR: "TotalSegmentator liver lesions on a CT ('liver_lesions') or an MRI ('liver_lesions_mr'). These "
+                    "tasks need a TotalSegmentator licence (free for non-commercial use).",
+}
+# AI segmentation: structure first, then the models that can segment it (Taranis model first)
+AI_STRUCTURES = [(W.SEGMENT_LIVER, "Whole liver", ["liver_ct", TOTALSEG_LIVER]),
+                 (W.SEGMENT_LUNGS, "Lungs", ["lungs_ct", TOTALSEG_LUNGS]),
+                 (W.SEGMENT_TUMOR, "Tumours", [TOTALSEG_TUMOR]),
+                 (W.SEGMENT_VIABLE, "Viable tumours (FDG PET)", ["tumor_fdg"])]
 CANDIDATE_SUFFIX = re.compile(r"\s*\([^()]*evaluate\)\s*$")
 STRUCTURE_ROLES = [W.SEGMENT_LIVER, W.SEGMENT_PERFUSED, W.SEGMENT_TUMOR, W.SEGMENT_VIABLE, W.SEGMENT_NORMAL,
                    W.SEGMENT_LUNGS]
@@ -69,6 +85,7 @@ STRUCTURE_HINTS = {
                       "tumour-to-normal ratio uses the perfused normal liver).",
     W.SEGMENT_LUNGS: "needed to calculate the LSF from the image.",
 }
+LSF_SOURCE_IMAGE = "image"   # LSF box: calculated from the dosimetry image of the case
 LSF_SOURCES = ["Planar scintigraphy", "SPECT/CT (other software)", "Pre-therapy value", "Other"]
 
 STEP_TITLES = {
@@ -204,6 +221,26 @@ def styledLabel(text="", style="", wordWrap=True):
     if style:
         label.setStyleSheet(style)
     return label
+
+
+def fitTypeCombo(combo, popupTexts=()):
+    """A short type selector that is never squeezed below its longest (short) item; its drop-down list is wide
+    enough for the full names (popupTexts)."""
+    metrics = combo.fontMetrics()
+
+    def width(text):
+        try:
+            return metrics.horizontalAdvance(text)
+        except AttributeError:
+            return metrics.width(text)
+
+    items = [combo.itemText(i) for i in range(combo.count)]
+    combo.setMinimumWidth(max(width(t) for t in items) + 40)   # arrow and frame
+    policy = combo.sizePolicy
+    policy.setHorizontalPolicy(qt.QSizePolicy.Minimum)
+    combo.setSizePolicy(policy)
+    if popupTexts:
+        combo.view().setMinimumWidth(max(width(t) for t in list(popupTexts) + items) + 30)
 
 
 def smallGray(text=""):
@@ -436,11 +473,12 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             pass
         self._entered = False
         self._updateEditorShortcuts()
+        self._removeSegmentationDock()
         self.removeObservers()
 
     def enter(self):
         self._entered = True
-        allowNarrowPanel(self.parent)   # long names must not widen the panel
+        tidyPanel(self.parent)   # long names must not widen the panel; controls are never squeezed
         toolbar = WorkflowToolbar.instance(create=False)
         if toolbar is not None:
             toolbar.onHubOpened()
@@ -462,6 +500,7 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         entered = getattr(self, "_entered", False)
         onSegmentation = entered and self._step == W.STEP_SEGMENTATION
         self._setEditorActive(onSegmentation)
+        self._showSegmentationDock(onSegmentation and self.controller.isActive)
         self._fitStack()
         # the segmentation layout (fusion, reference + segments, 3D) is also used to check the LSF segments
         active = entered and self._step in (W.STEP_SEGMENTATION, W.STEP_LSF) and self.controller.isActive
@@ -1051,7 +1090,9 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             typeCombo = qt.QComboBox()
             typeCombo.addItem("(type)", "")
             for imageType in R.ROLE_TYPES[role]:
-                typeCombo.addItem(R.TYPE_LABELS[imageType], imageType)
+                typeCombo.addItem(R.TYPE_SHORT_LABELS.get(imageType, R.TYPE_LABELS[imageType]), imageType)
+                typeCombo.setItemData(typeCombo.count - 1, R.TYPE_LABELS[imageType], qt.Qt.ToolTipRole)
+            fitTypeCombo(typeCombo, [R.TYPE_LABELS[t] for t in R.ROLE_TYPES[role]])
             typeCombo.connect("currentIndexChanged(int)", lambda index, role=role: self.onRoleTypeChanged(role))
             infoLabel = smallGray()
             rolesLayout.addWidget(nameLabel, row, 0, 2, 1, qt.Qt.AlignTop)
@@ -1100,9 +1141,12 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         treatmentLayout.addRow("Dose calculation:", self.doseMethodCombo)
         self.doseNuclideLabel = qt.QLabel("Radionuclide:")
         self.doseNuclideCombo = qt.QComboBox()
+        self.doseNuclideCombo.addItem("Auto (from the dosimetry image)", "")
         for nuclide, properties in DK.NUCLIDES.items():
             self.doseNuclideCombo.addItem(properties["label"], nuclide)
-        self.doseNuclideCombo.setToolTip("Radionuclide of the dose point kernel (only Y-90 for now).")
+        self.doseNuclideCombo.setToolTip(
+            "Therapy radionuclide: conversion factor and half-life of the dose calculation, the voxel S kernel and "
+            "the lung dose.\nAuto: Ho-166 for a Ho-166 image (image type, DICOM half-life or names), otherwise Y-90.")
         self.doseNuclideCombo.connect("currentIndexChanged(int)", self.onDoseNuclideChanged)
         treatmentLayout.addRow(self.doseNuclideLabel, self.doseNuclideCombo)
         self.doseMethodNoteLabel = styledLabel("", "color: #d97706;")
@@ -1154,20 +1198,31 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         index = max(0, self.microspheresCombo.findData(case.microspheres))
         if self.microspheresCombo.currentIndex != index:
             self.microspheresCombo.setCurrentIndex(index)
-        for combo, value in ((self.doseMethodCombo, case.doseMethod), (self.doseNuclideCombo, case.doseNuclide)):
+        nuclideChoice = "" if case.doseNuclideIsAuto else case.doseNuclide
+        for combo, value in ((self.doseMethodCombo, case.doseMethod), (self.doseNuclideCombo, nuclideChoice)):
             index = max(0, combo.findData(value))
             if combo.currentIndex != index:
                 combo.setCurrentIndex(index)
+        self.doseNuclideCombo.setItemText(
+            0, f"Auto: {DK.NUCLIDES[case.doseNuclide]['label']}"
+               + (" (from the dosimetry image)" if case.detectedNuclide() else " (default)"))
         voxelS = case.doseMethod == DK.METHOD_VOXEL_S
-        self.doseNuclideLabel.setVisible(voxelS)
-        self.doseNuclideCombo.setVisible(voxelS)
-        self.doseMethodNoteLabel.setVisible(voxelS)
-        self.doseMethodNoteLabel.text = (
-            "Experimental: the energy of each voxel is spread with the "
-            f"{DK.NUCLIDES[case.doseNuclide]['label']} dose point kernel ({DK.KERNEL_REFERENCE_SHORT}). The "
-            "conversion factor and half-life are locked to this radionuclide in the dosimetry modules. Published "
-            "dose thresholds were mostly derived with local deposition: compare with an LDM calculation."
-            if voxelS else "")
+        nuclideLabel = DK.NUCLIDES[case.doseNuclide]["label"]
+        notes = []
+        if case.doseNuclide != DK.DEFAULT_NUCLIDE:
+            notes.append(f"{nuclideLabel}: conversion factor {DK.NUCLIDES[case.doseNuclide]['conversionFactor']:g} "
+                         f"J/GBq, half-life {DK.NUCLIDES[case.doseNuclide]['halfLifeH']:g} h. The glass / resin dose "
+                         "checks are Y-90 values and are not applied.")
+        if voxelS:
+            notes.append(
+                "Experimental: the energy of each voxel is spread with the "
+                f"{nuclideLabel} dose point kernel ({DK.KERNEL_REFERENCE_SHORT}). The "
+                "conversion factor and half-life are locked to this radionuclide in the dosimetry modules. Published "
+                "dose thresholds were mostly derived with local deposition: compare with an LDM calculation.")
+            if not DK.kernelAvailable(case.doseNuclide):
+                notes.append(f"No {nuclideLabel} kernel files found: use local deposition.")
+        self.doseMethodNoteLabel.setVisible(bool(notes))
+        self.doseMethodNoteLabel.text = " ".join(notes)
         treatment = case.param(P_TREATMENT_DATETIME)
         self.treatmentKnownCheckBox.checked = bool(treatment)
         self.treatmentDateEdit.enabled = bool(treatment)
@@ -1303,6 +1358,19 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.jobsLayout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.jobsBox)
         self.jobWidgets = {}
+        # already aligned pairs (acquired together or registered) can still be corrected by hand
+        self.correctionBox = qt.QGroupBox("Correct an existing alignment")
+        correctionLayout = qt.QVBoxLayout(self.correctionBox)
+        correctionLayout.setSpacing(3)
+        self.correctionButtons = {}
+        for functionalRole, anatomyRole in CORRECTION_PAIRS:
+            button = qt.QPushButton()
+            button.setToolTip("Opens EasyReg with the move / rotate handles on the functional image, its own CT/MRI "
+                              "as reference (e.g. a SPECT/CT with a breathing or patient-motion shift).")
+            button.connect("clicked()", lambda f=functionalRole, a=anatomyRole: self.onCorrectAlignment(f, a))
+            correctionLayout.addWidget(button)
+            self.correctionButtons[(functionalRole, anatomyRole)] = button
+        layout.addWidget(self.correctionBox)
         self.skipRegistrationCheckBox = qt.QCheckBox("Skip registration (images are already aligned, or not needed)")
         self.skipRegistrationCheckBox.setToolTip("You are warned if an image still needs registration, but you can "
                                                  "continue.")
@@ -1327,6 +1395,14 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                            f"({R.ROLE_INFO[snapshot.primaryRole][0].lower()}). Segmentations are "
                                            "drawn in this space.")
             jobs = snapshot.jobs
+        anyPair = False
+        for (functionalRole, anatomyRole), button in self.correctionButtons.items():
+            functional, anatomy = case.roleNode(functionalRole), case.roleNode(anatomyRole)
+            button.visible = functional is not None and anatomy is not None and functional is not anatomy
+            if button.visible:
+                anyPair = True
+                button.text = f"Correct {functional.GetName()} on {anatomy.GetName()}"
+        self.correctionBox.visible = anyPair
         key = tuple((job.key, job.path, job.movingRole, job.fixedRole) for job in jobs)
         if key != self._jobsKey:
             self._jobsKey = key
@@ -1387,7 +1463,7 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             boxLayout.addWidget(badge, 0, 0, qt.Qt.AlignTop)
             boxLayout.addWidget(description, 0, 1)
             boxLayout.addWidget(status, 1, 1)
-            buttons = qt.QHBoxLayout()
+            buttons = qt.QVBoxLayout()   # one above the other: the long button text must not widen the panel
             if job.path == W.PATH_HYBRID:
                 openButton = qt.QPushButton("Register with EasyReg")
             else:
@@ -1416,6 +1492,23 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         case = self.controller.case
         moving = case.roleNode(job.movingRole)
         case.setParam(P_REGISTRATION_CHECKED + job.key, moving.GetID() if (checked and moving) else "")
+
+    def onCorrectAlignment(self, functionalRole, anatomyRole):
+        case = self.controller.case
+        functional, anatomy = case.roleNode(functionalRole), case.roleNode(anatomyRole)
+        if functional is None or anatomy is None:
+            return
+        widget = moduleWidget(EASYREG_MODULE)
+        if widget is None:
+            return
+        if not hasattr(widget, "startManualCorrection"):
+            slicer.util.warningDisplay("This version of EasyReg cannot correct an alignment by hand.")
+            return
+        try:
+            widget.startManualCorrection(functional, anatomy)
+        except Exception as e:
+            logging.exception(f"Taranis: manual correction: {e}")
+            slicer.util.errorDisplay(f"Could not start the manual correction: {e}")
 
     def onOpenEasyReg(self, job):
         case = self.controller.case
@@ -1457,6 +1550,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # =============================================================================================================
 
     def _buildSegmentationPage(self, layout):
+        """Single column, most used first: segmentation, structures, segments with the editing options, Segment
+        Editor. AI, tools and display are in a panel below the views (_buildSegmentationDock)."""
         row = qt.QHBoxLayout()
         self.segmentationSelector = nodeComboBox(["vtkMRMLSegmentationNode"], "Master segmentation of the case.")
         self.segmentationSelector.connect("currentNodeChanged(vtkMRMLNode*)", self.onSegmentationChanged)
@@ -1468,150 +1563,350 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         row.addWidget(createButton)
         layout.addLayout(row)
 
-        # -- Display windowing (views of the segmentation layout) --
-        windowBox = ctk.ctkCollapsibleButton()
-        windowBox.text = "Display windowing"
-        windowLayout = qt.QGridLayout(windowBox)
-        windowLayout.addWidget(qt.QLabel("CT/MRI:"), 0, 0)
-        for index, preset in enumerate(V.ANATOMY_WINDOW_PRESETS):
-            button = qt.QPushButton(preset[0])
-            button.setToolTip(preset[4] + " (the anatomical image of the views)")
-            button.connect("clicked()", lambda preset=preset: self.onAnatomyWindow(preset))
-            windowLayout.addWidget(button, index // 3, 1 + index % 3)
-        spectRow = (len(V.ANATOMY_WINDOW_PRESETS) + 2) // 3
-        windowLayout.addWidget(qt.QLabel("SPECT/PET:"), spectRow, 0)
-        spectButtons = qt.QHBoxLayout()
-        for percent in V.FUNCTIONAL_WINDOW_PERCENTS:
-            button = qt.QPushButton(f"0-{percent}%")
-            button.setToolTip(f"SPECT/PET window from 0 to {percent}% of its maximum")
-            button.connect("clicked()", lambda percent=percent: self.onFunctionalWindow(percent))
-            spectButtons.addWidget(button)
-        windowLayout.addLayout(spectButtons, spectRow, 1, 1, 3)
-        windowLayout.addWidget(qt.QLabel("Fusion:"), spectRow + 1, 0)
-        self.fusionOpacitySlider = ctk.ctkSliderWidget()
-        self.fusionOpacitySlider.minimum = 0.0
-        self.fusionOpacitySlider.maximum = 1.0
-        self.fusionOpacitySlider.singleStep = 0.05
-        self.fusionOpacitySlider.decimals = 2
-        self.fusionOpacitySlider.value = V.FUSION_OPACITY
-        self.fusionOpacitySlider.setToolTip("Opacity of the SPECT/PET over the anatomy in the fused views")
-        self.fusionOpacitySlider.connect("valueChanged(double)", V.setFusionOpacity)
-        windowLayout.addWidget(self.fusionOpacitySlider, spectRow + 1, 1, 1, 3)
-        windowLayout.addWidget(qt.QLabel("Layout:"), spectRow + 2, 0)
-        monitorRow = qt.QHBoxLayout()
-        self.segSingleMonitorButton = qt.QPushButton("Single monitor")
-        self.segSingleMonitorButton.setToolTip("All views in the main window: 2 x 2 slice views and the 3D view.")
-        self.segDualMonitorButton = qt.QPushButton("Dual monitor")
-        self.segDualMonitorButton.setToolTip("2 x 2 slice views in the main window; the 3D view of the segments in "
-                                             "its own window, maximized on the second screen.")
-        for button, mode in ((self.segSingleMonitorButton, "single"), (self.segDualMonitorButton, "dual")):
-            button.setCheckable(True)
-            button.connect("clicked()", lambda mode=mode: self.onSegmentationMonitorMode(mode))
-            monitorRow.addWidget(button)
-        windowLayout.addLayout(monitorRow, spectRow + 2, 1, 1, 3)
-        layout.addWidget(windowBox)
+        self.structureLabels = {}   # the structures checklist was removed (status: segment table, toolbar)
 
-        # -- Structures checklist --
-        checklistBox = ctk.ctkCollapsibleButton()
-        checklistBox.text = "Structures"
-        checklistLayout = qt.QGridLayout(checklistBox)
-        checklistLayout.setColumnStretch(1, 1)
-        self.structureLabels = {}
-        for index, role in enumerate(STRUCTURE_ROLES):
-            nameLabel = styledLabel(f"<b>{W.SEGMENT_ROLES[role][0]}</b>", wordWrap=False)
-            statusLabel = smallGray()
-            addButton = qt.QPushButton("+ Empty")
-            addButton.setToolTip("Add an empty segment with this role and select it in the Segment Editor below.")
-            addButton.connect("clicked()", lambda role=role: self.onAddSegment(role))
-            checklistLayout.addWidget(nameLabel, index, 0)
-            checklistLayout.addWidget(statusLabel, index, 1)
-            checklistLayout.addWidget(addButton, index, 2)
-            self.structureLabels[role] = statusLabel
-        layout.addWidget(checklistBox)
 
-        # -- Segments and roles --
+        # -- Segments and roles, with the editing options beside (wide panel) or below (narrow panel) --
         segmentsBox = ctk.ctkCollapsibleButton()
-        segmentsBox.text = "Segments and roles"
+        segmentsBox.text = "Segments"
         segmentsLayout = qt.QVBoxLayout(segmentsBox)
         self.segmentsTable = qt.QTableWidget(0, 4)
         self.segmentsTable.setHorizontalHeaderLabels(["Segment", "Role", "Volume", ""])
         self.segmentsTable.verticalHeader().visible = False
-        self.segmentsTable.horizontalHeader().setStretchLastSection(True)
+        # columns follow the panel width: name and role share the free space, volume and buttons as needed
+        header = self.segmentsTable.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(40)
+        for column, mode in ((0, qt.QHeaderView.Stretch), (1, qt.QHeaderView.Stretch),
+                             (2, qt.QHeaderView.ResizeToContents), (3, qt.QHeaderView.ResizeToContents)):
+            header.setSectionResizeMode(column, mode)
+        self.segmentsTable.setHorizontalScrollBarPolicy(qt.Qt.ScrollBarAlwaysOff)
         self.segmentsTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
         self.segmentsTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
         self.segmentsTable.setSelectionMode(qt.QAbstractItemView.SingleSelection)
-        self.segmentsTable.setMinimumHeight(200)
+        self.segmentsTable.setVerticalScrollBarPolicy(qt.Qt.ScrollBarAlwaysOff)
+        self.segmentsTable.setMinimumWidth(180)
+        self.segmentsTable.setToolTip(
+            "Roles are stored with the segmentation and used by the dosimetry modules. AI results appear in yellow "
+            "until you accept or discard them; after accepting, an AI segment is an ordinary segment that you can "
+            "edit freely in the Segment Editor below.")
         self.segmentsTable.connect("itemSelectionChanged()", self.onSegmentsTableSelection)
+        self._fitSegmentsTable()
         segmentsLayout.addWidget(self.segmentsTable)
-        segmentsLayout.addWidget(smallGray("Roles are stored with the segmentation and used by the dosimetry "
-                                           "modules. AI results appear in yellow until you accept or discard them."))
-        acceptHint = qt.QLabel("After accepting, an AI segment is an ordinary segment: edit it freely in the "
-                               "<b>Segment Editor below</b> (paint, erase, scissors, islands, smoothing...).")
-        acceptHint.setWordWrap(True)
-        acceptHint.setTextFormat(qt.Qt.RichText)
-        segmentsLayout.addWidget(acceptHint)
         layout.addWidget(segmentsBox)
 
-        # -- AI segmentation --
-        aiBox = ctk.ctkCollapsibleButton()
-        aiBox.text = "AI segmentation"
-        aiLayout = qt.QGridLayout(aiBox)
-        aiLayout.setColumnStretch(1, 1)
-        self.aiRows = {}
-        rows = [(spec.key, spec.label, spec.description) for spec in ai.MODELS]
-        rows += [(TOTALSEG_LIVER, "Whole liver (TotalSegmentator)",
-                  "TotalSegmentator on a CT (task 'total') or an MRI (task 'total_mr'); needs the TotalSegmentator "
-                  "extension."),
-                 (TOTALSEG_LUNGS, "Lungs (TotalSegmentator)",
-                  "TotalSegmentator lungs (CT: the five lobes merged; MRI: left and right lung)."),
-                 (TOTALSEG_TUMOR, "Liver tumours (TotalSegmentator)",
-                  "TotalSegmentator liver lesions on a CT ('liver_lesions') or an MRI ('liver_lesions_mr'). "
-                  "These tasks need a TotalSegmentator licence (free for non-commercial use).")]
-        for index, (key, label, description) in enumerate(rows):
-            nameLabel = qt.QLabel(label)
-            nameLabel.setToolTip(description)
-            inputCombo = nodeComboBox(["vtkMRMLScalarVolumeNode"], f"Input image of '{label}'.")
-            inputCombo.renameEnabled = False
-            runButton = qt.QPushButton("Run")
-            runButton.setToolTip(description)
-            runButton.connect("clicked()", lambda key=key: self.onRunAi(key))
-            downloadButton = qt.QPushButton("Download")
-            downloadButton.setToolTip("Download the model from the Taranis GitHub release.")
-            downloadButton.connect("clicked()", lambda key=key: self.onDownloadModel(key))
-            stateLabel = smallGray()
-            aiLayout.addWidget(nameLabel, 2 * index, 0)
-            aiLayout.addWidget(inputCombo, 2 * index, 1)
-            spec = ai.MODELS_BY_KEY.get(key)
-            roiButton = None
-            if spec is not None and spec.roiSizeMM:
-                roiButton = qt.QPushButton("ROI")
-                roiButton.setToolTip("Show the region of interest of this model (created on first use, centred on "
-                                     "the slice views). Drag its handles so that it covers the whole organ, then "
-                                     "Run.")
-                roiButton.connect("clicked()", lambda key=key: self.onShowModelRoi(key))
-                aiLayout.addWidget(roiButton, 2 * index, 2)
-            aiLayout.addWidget(downloadButton, 2 * index, 3)
-            aiLayout.addWidget(runButton, 2 * index, 4)
-            aiLayout.addWidget(stateLabel, 2 * index + 1, 1, 1, 4)
-            self.aiRows[key] = dict(input=inputCombo, run=runButton, download=downloadButton, state=stateLabel,
-                                    roi=roiButton)
-        base = 2 * len(rows)
-        self.aiCpuCheck = qt.QCheckBox("Run on the CPU (slower; use when the GPU memory is too small)")
-        aiLayout.addWidget(self.aiCpuCheck, base, 0, 1, 5)
-        aiLayout.addWidget(smallGray("Results are added as candidates (yellow, '… (AI - evaluate)'). Check them in "
-                                     "the Segment Editor below, correct if needed, then Accept (or Discard) them in "
-                                     "the segment table. The tumour model needs the whole liver and a registered "
-                                     "FDG PET."), base + 1, 0, 1, 5)
+        # -- Embedded Segment Editor: natural height (its controls are never squeezed, the panel scrolls); its own
+        #    masking section is replaced by the editing options above --
+        editorBox = ctk.ctkCollapsibleButton()
+        editorBox.text = "Segment Editor"
+        editorLayout = qt.QVBoxLayout(editorBox)
+        self.segmentEditorWidget = slicer.qMRMLSegmentEditorWidget()
+        self.segmentEditorWidget.setMRMLScene(slicer.mrmlScene)
+        for propertyName, value in (("segmentationNodeSelectorVisible", False), ("maximumNumberOfUndoStates", 10),
+                                    ("switchToSegmentationsButtonVisible", False)):
+            try:
+                setattr(self.segmentEditorWidget, propertyName, value)
+            except Exception:
+                pass
+        self._hideEditorMasking()
+        try:
+            table = slicer.util.findChild(self.segmentEditorWidget, "SegmentsTableView")
+            table.setMinimumHeight(EDITOR_TABLE_MIN_HEIGHT)
+        except Exception:
+            pass
+        editorLayout.addWidget(self.segmentEditorWidget)
+        layout.addWidget(editorBox)
+        self.editorBox = editorBox
+        self._editorShortcuts = False
+
+        # -- Editing options (in place of the editor's masking section), last on the page --
+        self.editingOptionsBox = self._buildEditingOptions()
+        layout.addWidget(self.editingOptionsBox)
+
+        # -- AI | Tools | Display: a panel below the views (not in the module panel), three columns --
+        self._buildSegmentationDock()
+
+    def _buildSegmentationDock(self):
+        """Bottom panel of the main window, shown only on the Segmentation step: AI segmentation, tools and
+        display settings side by side, so the module panel keeps only what is used while segmenting."""
+        content = qt.QWidget()
+        font = qt.QFont(content.font)   # smaller text (and so smaller buttons and drop-downs) than the module panel
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(max(7.0, font.pointSizeF() * DOCK_FONT_SCALE))
+        else:
+            font.setPixelSize(max(9, int(round(font.pixelSize() * DOCK_FONT_SCALE))))
+        content.setFont(font)
+        row = qt.QHBoxLayout(content)
+        row.setContentsMargins(4, 2, 4, 2)
+        boxes = []
+        for title, builder in (("AI segmentation", self._buildAiTab), ("Tools", self._buildToolsTab),
+                               ("Display", self._buildDisplayTab)):
+            box = qt.QGroupBox(title)
+            box.setFont(font)
+            boxLayout = qt.QVBoxLayout(box)
+            boxLayout.setContentsMargins(4, 4, 4, 4)
+            boxLayout.setSpacing(3)
+            builder(boxLayout)
+            boxLayout.addStretch(1)
+            row.addWidget(box, 1)
+            boxes.append(box)
+        # the three columns always share the width equally (their own preferred widths are ignored)
+        for box in boxes:
+            box.setMinimumWidth(box.minimumSizeHint.width())
+            box.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
+        scroll = qt.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(qt.QFrame.NoFrame)
+        scroll.setWidget(content)
+        dock = qt.QDockWidget("Taranis - Segmentation: AI, tools and display")
+        dock.setObjectName("TaranisSegmentationDock")
+        dock.setTitleBarWidget(qt.QWidget())   # no title bar
+        dock.setFeatures(qt.QDockWidget.DockWidgetMovable | qt.QDockWidget.DockWidgetFloatable)
+        dock.setAllowedAreas(qt.Qt.BottomDockWidgetArea | qt.Qt.TopDockWidgetArea)
+        dock.setWidget(scroll)
+        self.segDock = dock
+        self.segDockContent = content
+        self._segDockSized = False
+        mainWindow = slicer.util.mainWindow()
+        if mainWindow is not None:
+            mainWindow.addDockWidget(qt.Qt.BottomDockWidgetArea, dock)
+        dock.hide()
+        tidyPanel(content)
+
+    def _showSegmentationDock(self, show):
+        dock = getattr(self, "segDock", None)
+        if dock is None:
+            return
+        if show and dock.isHidden():
+            dock.show()
+            if not self._segDockSized:
+                self._segDockSized = True
+                mainWindow = slicer.util.mainWindow()
+                try:
+                    mainWindow.resizeDocks([dock], [DOCK_HEIGHT], qt.Qt.Vertical)
+                except Exception:
+                    pass
+        elif not show and not dock.isHidden():
+            dock.hide()
+
+    def _removeSegmentationDock(self):
+        dock = getattr(self, "segDock", None)
+        if dock is None:
+            return
+        self.segDock = None
+        try:
+            dock.hide()
+            mainWindow = slicer.util.mainWindow()
+            if mainWindow is not None:
+                mainWindow.removeDockWidget(dock)
+            dock.deleteLater()
+        except Exception as e:
+            logging.warning(f"Taranis: could not remove the segmentation panel: {e}")
+
+    # -- Editing options (in place of the Segment Editor's masking section) --
+
+    def _buildEditingOptions(self):
+        box = ctk.ctkCollapsibleButton()
+        box.text = "Editing options"
+        boxLayout = qt.QVBoxLayout(box)
+        boxLayout.setSpacing(3)
+        areaRow = qt.QHBoxLayout()
+        areaRow.addWidget(qt.QLabel("Editable area:"))
+        self.maskModeCombo = qt.QComboBox()
+        self.maskModeCombo.setToolTip("Where the Segment Editor effects may change the selected segment.")
+        self.maskModeCombo.connect("activated(int)", self.onMaskModeChosen)
+        areaRow.addWidget(self.maskModeCombo, 1)
+        boxLayout.addLayout(areaRow)
+        self.intensityMaskCheck = qt.QCheckBox("Editable intensity range")
+        self.intensityMaskCheck.setToolTip("Effects only change voxels of the source image within this range "
+                                           "(e.g. HU of the liver when painting on the CT).")
+        self.intensityMaskCheck.connect("toggled(bool)", self.onIntensityMaskToggled)
+        boxLayout.addWidget(self.intensityMaskCheck)
+        self.intensityRange = ctk.ctkRangeWidget()
+        self.intensityRange.singleStep = 1.0
+        self.intensityRange.decimals = 0
+        self.intensityRange.connect("valuesChanged(double,double)", self.onIntensityRangeChanged)
+        boxLayout.addWidget(self.intensityRange)
+        overlapLabel = smallGray("Overlap: allowed (segments never take voxels from each other).")
+        overlapLabel.setToolTip("Tumours and perfused volumes lie inside the whole liver, so painting one segment "
+                                "never removes voxels from another ('Modify other segments: Allow overlap').")
+        boxLayout.addWidget(overlapLabel)
+        return box
+
+    def _hideEditorMasking(self):
+        """The Segment Editor's masking section (last in the editor, the first thing squeezed out of reach) is
+        replaced by the editing options at the end of the page."""
+        for name in ("MaskingGroupBox", "MaskingCollapsibleButton"):
+            try:
+                slicer.util.findChild(self.segmentEditorWidget, name).visible = False
+                return
+            except Exception:
+                pass
+
+    def _intensityMaskApi(self, node):
+        """(get flag, set flag, get range, set range) of the editor node: 'Source' names since Slicer 5.2, 'Master'
+        before."""
+        for prefix in ("SourceVolume", "MasterVolume"):
+            if hasattr(node, f"Set{prefix}IntensityMask"):
+                return (getattr(node, f"Get{prefix}IntensityMask"), getattr(node, f"Set{prefix}IntensityMask"),
+                        getattr(node, f"Get{prefix}IntensityMaskRange"),
+                        getattr(node, f"Set{prefix}IntensityMaskRange"))
+        return None
+
+    def _refreshEditingOptions(self, node=None):
+        node = node or self._editorNode()
+        if node is None or not hasattr(self, "maskModeCombo"):
+            return
+        S = slicer.vtkMRMLSegmentationNode
+        modes = [("Everywhere", S.EditAllowedEverywhere, ""), ("Inside all segments", S.EditAllowedInsideAllSegments, ""),
+                 ("Inside visible segments", S.EditAllowedInsideVisibleSegments, ""),
+                 ("Outside all segments", S.EditAllowedOutsideAllSegments, ""),
+                 ("Outside visible segments", S.EditAllowedOutsideVisibleSegments, "")]
+        segmentationNode = node.GetSegmentationNode()
+        if segmentationNode is not None and hasattr(S, "EditAllowedInsideSingleSegment"):
+            segmentation = segmentationNode.GetSegmentation()
+            for segmentID in segmentIDs(segmentationNode):
+                segment = segmentation.GetSegment(segmentID)
+                if segment is not None:
+                    modes.append((f"Inside '{segment.GetName()}'", S.EditAllowedInsideSingleSegment, segmentID))
+        current = (node.GetMaskMode(), node.GetMaskSegmentID() or "" if hasattr(node, "GetMaskSegmentID") else "")
+        if current[0] != getattr(S, "EditAllowedInsideSingleSegment", -1):
+            current = (current[0], "")
+        self.maskModeCombo.blockSignals(True)
+        self.maskModeCombo.clear()
+        self._maskModes = []
+        for label, mode, segmentID in modes:
+            self.maskModeCombo.addItem(label)
+            self._maskModes.append((mode, segmentID))
+            if (mode, segmentID) == current:
+                self.maskModeCombo.setCurrentIndex(self.maskModeCombo.count - 1)
+        self.maskModeCombo.blockSignals(False)
+
+        api = self._intensityMaskApi(node)
+        self.intensityMaskCheck.enabled = api is not None
+        if api is None:
+            self.intensityRange.enabled = False
+            return
+        getFlag, _setFlag, getRange, _setRange = api
+        source = self._editorSourceVolume()
+        low, high = -1024.0, 3071.0
+        if source is not None and source.GetImageData() is not None:
+            low, high = source.GetImageData().GetScalarRange()
+        values = getRange()
+        self.intensityMaskCheck.blockSignals(True)
+        self.intensityRange.blockSignals(True)
+        try:
+            self.intensityMaskCheck.checked = bool(getFlag())
+            self.intensityRange.setRange(min(low, values[0]), max(high, values[1]))
+            self.intensityRange.setValues(values[0], values[1])
+            self.intensityRange.enabled = bool(getFlag())
+        finally:
+            self.intensityMaskCheck.blockSignals(False)
+            self.intensityRange.blockSignals(False)
+
+    def onMaskModeChosen(self, index):
+        node = self._editorNode()
+        if node is None or not (0 <= index < len(getattr(self, "_maskModes", []))):
+            return
+        mode, segmentID = self._maskModes[index]
+        wasModifying = node.StartModify()
+        try:
+            if segmentID and hasattr(node, "SetMaskSegmentID"):
+                node.SetMaskSegmentID(segmentID)
+            node.SetMaskMode(mode)
+        finally:
+            node.EndModify(wasModifying)
+
+    def onIntensityMaskToggled(self, checked):
+        node = self._editorNode()
+        api = self._intensityMaskApi(node) if node is not None else None
+        if api is None:
+            return
+        if checked:
+            api[3](self.intensityRange.minimumValue, self.intensityRange.maximumValue)
+        api[1](checked)
+        self.intensityRange.enabled = checked
+
+    def onIntensityRangeChanged(self, low, high):
+        node = self._editorNode()
+        api = self._intensityMaskApi(node) if node is not None else None
+        if api is not None:
+            api[3](low, high)
+
+    # -- Bottom tabs --
+
+    def _buildAiTab(self, layout):
+        grid = qt.QGridLayout()
+        grid.setColumnStretch(1, 1)
+        grid.setVerticalSpacing(3)
+        self.aiStructureCombo = qt.QComboBox()
+        for role, label, keys in AI_STRUCTURES:
+            self.aiStructureCombo.addItem(label, role)
+        self.aiStructureCombo.setToolTip("Structure to segment.")
+        self.aiModelCombo = qt.QComboBox()
+        self.aiModelCombo.setToolTip("Model that segments it: the Taranis model or TotalSegmentator.")
+        self.aiInputCombo = nodeComboBox(["vtkMRMLScalarVolumeNode"], "Input image of the model (chosen from the "
+                                         "imaging roles; change it if needed).")
+        self.aiInputCombo.renameEnabled = False
+        grid.addWidget(qt.QLabel("Structure:"), 0, 0)
+        grid.addWidget(self.aiStructureCombo, 0, 1)
+        grid.addWidget(qt.QLabel("Model:"), 1, 0)
+        grid.addWidget(self.aiModelCombo, 1, 1)
+        grid.addWidget(qt.QLabel("Input:"), 2, 0)
+        grid.addWidget(self.aiInputCombo, 2, 1)
+        self.aiDownloadButton = qt.QPushButton("Download")
+        self.aiDownloadButton.setToolTip("Download the model from the Taranis GitHub release.")
+        self.aiDownloadButton.connect("clicked()", lambda: self.onDownloadModel(self._aiKey()))
+        self.aiRoiButton = qt.QPushButton("ROI")
+        self.aiRoiButton.setToolTip("Show the region of interest of this model (created on first use, centred on the "
+                                    "slice views). Drag its handles so that it covers the whole organ, then Run.")
+        self.aiRoiButton.connect("clicked()", lambda: self.onShowModelRoi(self._aiKey()))
+        self.aiRunButton = qt.QPushButton("Run")
+        self.aiRunButton.setStyleSheet("font-weight: bold;")
+        self.aiRunButton.connect("clicked()", lambda: self.onRunAi(self._aiKey()))
+        grid.addWidget(self.aiDownloadButton, 0, 2)
+        grid.addWidget(self.aiRoiButton, 1, 2)
+        grid.addWidget(self.aiRunButton, 2, 2)
+        layout.addLayout(grid)
+        self.aiRoiLabel = styledLabel("", wordWrap=False)
+        self.aiRoiLabel.setTextFormat(qt.Qt.RichText)
+        layout.addWidget(self.aiRoiLabel)
+        self.aiInfoLabel = smallGray()
+        layout.addWidget(self.aiInfoLabel)
+        self.aiStructureCombo.connect("currentIndexChanged(int)", self._fillAiModels)
+        self.aiModelCombo.connect("currentIndexChanged(int)", self.onAiModelChanged)
+        self.aiInputCombo.connect("currentNodeChanged(vtkMRMLNode*)", lambda node: self._refreshAiPanel())
+        self._fillAiModels()
+        self.aiCpuCheck = qt.QCheckBox("Run on the CPU")
+        self.aiCpuCheck.setToolTip("Slower; use when the GPU memory is too small.")
+        grid.addWidget(self.aiCpuCheck, 4, 1, 1, 2)
+        self.aiQualityLabel = qt.QLabel("Quality:")
+        self.aiQualityCombo = qt.QComboBox()
+        savedQuality = settingText(SETTING_TOTALSEG_QUALITY, ai.TOTALSEG_QUALITY_FULL)
+        for quality in ai.totalSegmentatorQualities():
+            self.aiQualityCombo.addItem(ai.TOTALSEG_QUALITY_LABELS[quality], quality)
+        self.aiQualityCombo.setCurrentIndex(max(0, self.aiQualityCombo.findData(savedQuality)))
+        self.aiQualityCombo.setToolTip("TotalSegmentator resolution: full (1.5 mm) is the most accurate and the "
+                                       "slowest; fast (3 mm) and fastest (6 mm) need less time and memory but give "
+                                       "coarser borders.")
+        self.aiQualityCombo.connect("currentIndexChanged(int)", lambda index: setSetting(
+            SETTING_TOTALSEG_QUALITY, self.aiQualityCombo.currentData or ai.TOTALSEG_QUALITY_FULL))
+        grid.addWidget(self.aiQualityLabel, 3, 0)
+        grid.addWidget(self.aiQualityCombo, 3, 1)
+        self._refreshAiPanel()
+        self.aiRunButton.setToolTip("Results are added as candidates (yellow, '… (AI - evaluate)'). Check them in the Segment "
+                          "Editor, correct if needed, then Accept (or Discard) them in the segment table. The tumour "
+                          "model needs the whole liver and a registered FDG PET.")
         self.aiStatus = styledLabel("")
-        aiLayout.addWidget(self.aiStatus, base + 2, 0, 1, 5)
-        aiLayout.addWidget(qt.QLabel("Dependencies:"), base + 3, 0)
+        layout.addWidget(self.aiStatus)
+        layout.addWidget(qt.QLabel("Dependencies:"))
         dependencyButtons = qt.QHBoxLayout()
-        installMonaiButton = qt.QPushButton("Install MONAI + einops")
+        installMonaiButton = qt.QPushButton("MONAI + einops")
         installMonaiButton.setToolTip("Install the MONAI and einops Python packages into Slicer's Python (needed by "
                                       "the Taranis AI models). PyTorch is not changed. Restart Slicer afterwards.")
         installMonaiButton.connect("clicked()", self.onInstallMonai)
         dependencyButtons.addWidget(installMonaiButton)
-        pytorchButton = qt.QPushButton("PyTorch Utils")
+        pytorchButton = qt.QPushButton("PyTorch")
         pytorchButton.setToolTip("Open the PyTorch Utils module (PyTorch extension) to install PyTorch for your "
                                  "computer (GPU or CPU).")
         pytorchButton.connect("clicked()", lambda: self.onOpenDependencyModule("PyTorchUtils", "PyTorch"))
@@ -1622,31 +1917,36 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         totalSegButton.connect("clicked()",
                                lambda: self.onOpenDependencyModule("TotalSegmentator", "TotalSegmentator"))
         dependencyButtons.addWidget(totalSegButton)
-        aiLayout.addLayout(dependencyButtons, base + 3, 1, 1, 4)
-        # never squeezed by the boxes below (e.g. when Tools is expanded)
-        aiBox.setSizePolicy(qt.QSizePolicy.Preferred, qt.QSizePolicy.Minimum)
-        aiBox.setMinimumHeight(500)
-        layout.addWidget(aiBox)
+        layout.addLayout(dependencyButtons)
 
-        # -- Tools --
-        toolsBox = ctk.ctkCollapsibleButton()
-        toolsBox.text = "Tools"
-        toolsLayout = qt.QGridLayout(toolsBox)
-        toolsLayout.setColumnStretch(1, 1)
-        normalButton = qt.QPushButton("Normal liver = liver − tumours")
+    def _buildAddSegmentTab(self, layout):
+        layout.addWidget(qt.QLabel("Add empty segment:"))
+        grid = qt.QGridLayout()
+        grid.setVerticalSpacing(3)
+        roles = [role for role in W.SEGMENT_ROLE_KEYS]
+        for index, role in enumerate(roles):
+            hint = STRUCTURE_HINTS.get(role, "")
+            button = qt.QPushButton(W.SEGMENT_ROLES[role][0])
+            button.setToolTip(f"Add an empty '{W.SEGMENT_ROLES[role][0]}' segment and select it in the Segment "
+                              f"Editor." + (f"\n{hint}" if hint else ""))
+            button.connect("clicked()", lambda role=role: self.onAddSegment(role))
+            grid.addWidget(button, index // 2, index % 2)
+        layout.addLayout(grid)
+
+    def _buildToolsTab(self, layout):
+        self._buildAddSegmentTab(layout)   # empty segments first, then the segment tools
+        layout.addWidget(qt.QLabel("Segment tools:"))
+        normalButton = qt.QPushButton("Normal liver (− tumours)")
         normalButton.setToolTip("Create or update the normal-liver segment: the whole liver without any tumour.")
         normalButton.connect("clicked()", lambda: self.runSegmentTool(segtools.makeNormalLiver))
-        toolsLayout.addWidget(normalButton, 0, 0, 1, 2)
-        perfusedNormalButton = qt.QPushButton("Perfused normal = perfused − tumours")
+        perfusedNormalButton = qt.QPushButton("Perfused normal (− tumours)")
         perfusedNormalButton.setToolTip("Create or update the perfused normal liver: each perfused volume (inside the "
                                         "whole liver) without any tumour, one segment per perfused volume. The dose "
                                         "checks use it for the tumour-to-normal ratio and the normal tissue dose.")
         perfusedNormalButton.connect("clicked()", lambda: self.runSegmentTool(segtools.makePerfusedNormal))
-        toolsLayout.addWidget(perfusedNormalButton, 0, 2, 1, 2)
-        toolsLayout.addWidget(smallGray("Clipping to the liver (Logical operators / masking) and splitting into "
-                                        "lesions (Islands) are in the Segment Editor below."), 1, 0, 1, 4)
 
-        perfusedButton = qt.QPushButton("Perfused volume from uptake")
+        perfusedRow = qt.QHBoxLayout()
+        perfusedButton = qt.QPushButton("Perfused from uptake")
         perfusedButton.setToolTip("Candidate perfused volume: liver voxels of the dosimetry image (MAA / Y-90) "
                                   "with at least this percentage of the maximum uptake in the liver; holes filled, "
                                   "regions smaller than 5 mL removed.")
@@ -1659,43 +1959,68 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                             "percentage of the robust maximum (99.9th percentile) of the uptake "
                                             "inside the whole liver. Review the candidate in the views.")
         self.perfusedPercentSpin.setSuffix(" % of max")
-        toolsLayout.addWidget(perfusedButton, 2, 0, 1, 2)
-        toolsLayout.addWidget(qt.QLabel("threshold"), 2, 2, qt.Qt.AlignRight)
-        toolsLayout.addWidget(self.perfusedPercentSpin, 2, 3)
+        grid = qt.QGridLayout()
+        grid.addWidget(normalButton, 0, 0)
+        grid.addWidget(perfusedNormalButton, 0, 1)
+        grid.addWidget(perfusedButton, 1, 0)
+        perfusedRow.addWidget(qt.QLabel("threshold:"))
+        perfusedRow.addWidget(self.perfusedPercentSpin, 1)
+        grid.addLayout(perfusedRow, 1, 1)
 
         geometryButton = qt.QPushButton("Check geometry")
         geometryButton.setToolTip("Look for overlaps, segments outside the liver and unusual volumes. The result "
                                   "is shown on the toolbar until the segments change.")
         geometryButton.connect("clicked()", self.onCheckGeometry)
-        toolsLayout.addWidget(geometryButton, 3, 0, 1, 2)
+        grid.addWidget(geometryButton, 2, 0)
+        layout.addLayout(grid)
+        geometryButton.setToolTip(geometryButton.toolTip + "\nClipping to the liver and splitting into lesions: "
+                                  "Logical operators and Islands in the Segment Editor.")
         self.toolStatus = styledLabel("")
-        toolsLayout.addWidget(self.toolStatus, 4, 0, 1, 4)
-        layout.addWidget(toolsBox)
+        layout.addWidget(self.toolStatus)
 
-        # -- Embedded Segment Editor --
-        editorBox = ctk.ctkCollapsibleButton()
-        editorBox.text = "Segment Editor"
-        editorLayout = qt.QVBoxLayout(editorBox)
-        self.segmentEditorWidget = slicer.qMRMLSegmentEditorWidget()
-        self.segmentEditorWidget.setMRMLScene(slicer.mrmlScene)
-        for propertyName, value in (("segmentationNodeSelectorVisible", False), ("maximumNumberOfUndoStates", 10),
-                                    ("switchToSegmentationsButtonVisible", False)):
-            try:
-                setattr(self.segmentEditorWidget, propertyName, value)
-            except Exception:
-                pass
-        # constant height: on its own the editor grows and shrinks with the segment list and the effect options,
-        # moving everything around it; content taller than this scrolls inside the box
-        editorScroll = qt.QScrollArea()
-        editorScroll.setWidgetResizable(True)
-        editorScroll.setFrameShape(qt.QFrame.NoFrame)
-        editorScroll.setHorizontalScrollBarPolicy(qt.Qt.ScrollBarAlwaysOff)
-        editorScroll.setWidget(self.segmentEditorWidget)
-        editorScroll.setFixedHeight(EDITOR_HEIGHT)
-        editorLayout.addWidget(editorScroll)
-        layout.addWidget(editorBox)
-        self.editorBox = editorBox
-        self._editorShortcuts = False
+    def _buildDisplayTab(self, layout):
+        form = qt.QFormLayout()
+        form.setVerticalSpacing(3)
+        # window buttons in two rows each, so the column stays narrow
+        presetGrid = qt.QGridLayout()
+        presetGrid.setVerticalSpacing(2)
+        perRow = (len(V.ANATOMY_WINDOW_PRESETS) + 1) // 2
+        for index, preset in enumerate(V.ANATOMY_WINDOW_PRESETS):
+            button = qt.QPushButton(preset[0])
+            button.setToolTip(preset[4] + " (the anatomical image of the views)")
+            button.connect("clicked()", lambda preset=preset: self.onAnatomyWindow(preset))
+            presetGrid.addWidget(button, index // perRow, index % perRow)
+        form.addRow("CT/MRI:", presetGrid)
+        spectGrid = qt.QGridLayout()
+        spectGrid.setVerticalSpacing(2)
+        perRow = (len(V.FUNCTIONAL_WINDOW_PERCENTS) + 1) // 2
+        for index, percent in enumerate(V.FUNCTIONAL_WINDOW_PERCENTS):
+            button = qt.QPushButton(f"0-{percent}%")
+            button.setToolTip(f"SPECT/PET window from 0 to {percent}% of its maximum")
+            button.connect("clicked()", lambda percent=percent: self.onFunctionalWindow(percent))
+            spectGrid.addWidget(button, index // perRow, index % perRow)
+        form.addRow("SPECT/PET:", spectGrid)
+        self.fusionOpacitySlider = ctk.ctkSliderWidget()
+        self.fusionOpacitySlider.minimum = 0.0
+        self.fusionOpacitySlider.maximum = 1.0
+        self.fusionOpacitySlider.singleStep = 0.05
+        self.fusionOpacitySlider.decimals = 2
+        self.fusionOpacitySlider.value = V.FUSION_OPACITY
+        self.fusionOpacitySlider.setToolTip("Opacity of the SPECT/PET over the anatomy in the fused views")
+        self.fusionOpacitySlider.connect("valueChanged(double)", V.setFusionOpacity)
+        form.addRow("Fusion:", self.fusionOpacitySlider)
+        monitorRow = qt.QHBoxLayout()
+        self.segSingleMonitorButton = qt.QPushButton("Single monitor")
+        self.segSingleMonitorButton.setToolTip("All views in the main window: 2 x 2 slice views and the 3D view.")
+        self.segDualMonitorButton = qt.QPushButton("Dual monitor")
+        self.segDualMonitorButton.setToolTip("2 x 2 slice views in the main window; the 3D view of the segments in "
+                                             "its own window, maximized on the second screen.")
+        for button, mode in ((self.segSingleMonitorButton, "single"), (self.segDualMonitorButton, "dual")):
+            button.setCheckable(True)
+            button.connect("clicked()", lambda mode=mode: self.onSegmentationMonitorMode(mode))
+            monitorRow.addWidget(button)
+        form.addRow("Layout:", monitorRow)
+        layout.addLayout(form)
 
     # -- Segment Editor (embedded) --
 
@@ -1811,6 +2136,10 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if node.GetOverwriteMode() != allow:
             node.SetOverwriteMode(allow)
         self._isolateForFillBetweenSlices(node)
+        try:
+            self._refreshEditingOptions(node)
+        except Exception as e:
+            logging.warning(f"Taranis: could not update the editing options: {e}")
 
     FILL_BETWEEN_SLICES = "Fill between slices"
 
@@ -1917,6 +2246,10 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         segments = snapshot.segments if snapshot else []
         self._refreshStructures(snapshot, segments)
         self._refreshAiRows(case)
+        try:
+            self._refreshEditingOptions()
+        except Exception as e:
+            logging.warning(f"Taranis: could not update the editing options: {e}")
         key = tuple((s.segmentID, s.name, s.role, s.empty, s.candidate, s.voxels) for s in segments)
         if key == self._segmentsKey and (not self._segLayoutShown or segmentationNode is self._segLayoutSegmentation):
             return
@@ -1965,66 +2298,127 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 self.segmentsTable.setItem(row, 3, qt.QTableWidgetItem(""))
             if segment.segmentID == selected:
                 self.segmentsTable.selectRow(row)
-        self.segmentsTable.resizeColumnToContents(0)
-        self.segmentsTable.resizeColumnToContents(2)
+        self._fitSegmentsTable()
+
+    def _fitSegmentsTable(self):
+        """The segment table is as tall as its rows (no inner scrolling; the module panel scrolls instead)."""
+        table = self.segmentsTable
+        table.resizeRowsToContents()
+        header = table.horizontalHeader()
+        height = header.sizeHint.height()
+        rows = table.rowCount
+        height += sum(table.rowHeight(row) for row in range(rows)) if rows else table.verticalHeader().defaultSectionSize
+        height += 2 * table.frameWidth + 2
+        table.setMinimumHeight(height)
+        table.setMaximumHeight(height)
 
     def _refreshStructures(self, snapshot, segments):
+        """One short line per structure; what to do when it is missing is in the tooltip."""
         relative = snapshot is not None and snapshot.mode == R.MODE_RELATIVE
+        segmentationNode = self.controller.case.roleNode(R.ROLE_SEGMENTATION)
         for role, label in self.structureLabels.items():
             found = [s for s in segments if s.role == role]
             candidates = [s for s in segments if s.candidate and
-                          self._candidateRole(self.controller.case.roleNode(R.ROLE_SEGMENTATION), s.segmentID) == role]
+                          self._candidateRole(segmentationNode, s.segmentID) == role]
             if found:
                 total = sum(s.volumeML or 0.0 for s in found)
-                text = f"<span style='color:#16a34a'>✔</span> {len(found)} segment(s)"
+                text = f"<span style='color:#16a34a'>✔</span> {len(found)}"
                 if total:
-                    text += f", {total:.0f} mL" if total >= 10 else f", {total:.1f} mL"
+                    text += f" · {total:.0f} mL" if total >= 10 else f" · {total:.1f} mL"
                 if any(s.empty for s in found):
-                    text += " <span style='color:#d97706'>(empty segment)</span>"
+                    text += " <span style='color:#d97706'>· empty</span>"
             else:
                 required = role == W.SEGMENT_LIVER or (role == W.SEGMENT_PERFUSED and relative)
-                color = "#dc2626" if role == W.SEGMENT_LIVER else ("#d97706" if required else "#6b7280")
-                text = f"<span style='color:{color}'>{'missing' if required else 'none'}</span>"
-                text += f" – {STRUCTURE_HINTS[role]}"
+                color = "#dc2626" if role == W.SEGMENT_LIVER else "#d97706"
+                text = f"<span style='color:{color}'>missing</span>" if required else "–"
             if candidates:
-                text += f" · <span style='color:#b45309'>{len(candidates)} AI candidate(s) to review</span>"
+                text += f" <span style='color:#b45309'>· {len(candidates)} AI to review</span>"
             label.setText(text)
+
+    def _aiKey(self):
+        return self.aiModelCombo.currentData or ""
+
+    def _aiModelLabel(self, key):
+        if key in TOTALSEG_KEYS:
+            return "TotalSegmentator (CT or MRI)"
+        spec = ai.MODELS_BY_KEY[key]
+        return "Taranis model (FDG PET)" if spec.inputKind == ai.INPUT_PET else "Taranis model (CT)"
+
+    def _aiDescription(self, key):
+        return TOTALSEG_DESCRIPTIONS[key] if key in TOTALSEG_KEYS else ai.MODELS_BY_KEY[key].description
+
+    def _fillAiModels(self, *args):
+        keys = AI_STRUCTURES[max(0, self.aiStructureCombo.currentIndex)][2]
+        self.aiModelCombo.blockSignals(True)
+        self.aiModelCombo.clear()
+        for key in keys:
+            self.aiModelCombo.addItem(self._aiModelLabel(key), key)
+        self.aiModelCombo.blockSignals(False)
+        self.onAiModelChanged()
+
+    def onAiModelChanged(self, *args):
+        """A new model: its input image is chosen again from the imaging roles."""
+        case = self.controller.case if self.controller.isActive else None
+        if case is not None:
+            default = self._defaultAiInput(case, self._aiKey())
+            if default is not None:
+                self.aiInputCombo.setCurrentNode(default)
+        self._refreshAiPanel()
 
     def _refreshAiRows(self, case):
         rolesKey = tuple((role, node.GetID() if node else "") for role, node in sorted(case.roleNodes().items()))
         if rolesKey != self._aiDefaultsKey:
             self._aiDefaultsKey = rolesKey
-            for key, row in self.aiRows.items():
-                default = self._defaultAiInput(case, key)
-                if default is not None:
-                    row["input"].setCurrentNode(default)
-        missingPackage = ai.missingPackage()
-        for key, row in self.aiRows.items():
-            if key in TOTALSEG_KEYS:
-                available = ai.totalSegmentatorAvailable()
-                row["download"].visible = False
-                row["run"].enabled = available
-                text = ("TotalSegmentator installed (the first run of a task downloads its weights)." if available
-                        else "Install the TotalSegmentator extension (Extensions Manager).")
-                if available and key == TOTALSEG_TUMOR:
-                    text += " Needs a TotalSegmentator licence (free for non-commercial use)."
-                row["state"].text = text
-                continue
+            default = self._defaultAiInput(case, self._aiKey())
+            if default is not None:
+                self.aiInputCombo.setCurrentNode(default)
+        self._refreshAiPanel()
+
+    def _refreshAiPanel(self):
+        """Buttons, ROI state (red: needed, green: placed) and the grey model information of the chosen model."""
+        key = self._aiKey()
+        if not key:
+            return
+        needsRoi = False
+        roiPlaced = False
+        totalSeg = key in TOTALSEG_KEYS
+        if hasattr(self, "aiQualityCombo"):
+            self.aiQualityLabel.visible = self.aiQualityCombo.visible = totalSeg
+            if totalSeg:
+                volume = self.aiInputCombo.currentNode()
+                supported = ai.totalSegmentatorSupportsQuality(TOTALSEG_KEYS[key], volume is not None
+                                                                and self._isMRI(volume))
+                self.aiQualityCombo.enabled = supported and self.aiQualityCombo.count > 1
+                self.aiQualityLabel.setToolTip("" if supported else "This task has only the full quality model.")
+        if totalSeg:
+            available = ai.totalSegmentatorAvailable()
+            self.aiDownloadButton.visible = False
+            self.aiRunButton.enabled = available
+            state = ("TotalSegmentator installed (the first run of a task downloads its weights)." if available
+                     else "Install the TotalSegmentator extension (Extensions Manager).")
+            self.aiInfoLabel.setToolTip("")
+        else:
             spec = ai.MODELS_BY_KEY[key]
+            missingPackage = ai.missingPackage()
             path = ai.findModel(spec)
-            row["download"].visible = path is None
-            row["run"].enabled = path is not None and missingPackage is None
+            self.aiDownloadButton.visible = path is None
+            self.aiRunButton.enabled = path is not None and missingPackage is None
             if missingPackage:
-                row["state"].text = f"Python package '{missingPackage}' missing (PyTorch extension / MONAI)."
+                state = f"Python package '{missingPackage}' missing (PyTorch extension / MONAI)."
             elif path is None:
-                row["state"].text = f"{spec.fileName} not found: download it or set the AI models folder (Home)."
+                state = f"{spec.fileName} not found: download it or set the AI models folder (Home)."
             else:
-                roi = ai.modelRoi(spec) if spec.roiSizeMM else None
-                text = f"Model {spec.fileName} found."
-                if spec.roiSizeMM:
-                    text += " ROI placed." if roi is not None else " Place the ROI first (button 'ROI')."
-                row["state"].text = text
-                row["state"].setToolTip(path)
+                state = f"Model {spec.fileName} found."
+            self.aiInfoLabel.setToolTip(path or "")
+            needsRoi = bool(spec.roiSizeMM)
+            roiPlaced = needsRoi and ai.modelRoi(spec) is not None
+        self.aiRoiButton.visible = needsRoi
+        self.aiRoiLabel.visible = needsRoi
+        if needsRoi:
+            self.aiRoiLabel.text = ("<span style='color:#16a34a'>✔ ROI placed</span>" if roiPlaced else
+                                    "<span style='color:#dc2626'>ROI needed: press ROI and cover the whole organ"
+                                    "</span>")
+        self.aiInfoLabel.text = f"{self._aiDescription(key)}\n{state}"
 
     def _defaultAiInput(self, case, key):
         def ofType(roles, wanted):
@@ -2231,9 +2625,9 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onShowModelRoi(self, key):
         spec = ai.MODELS_BY_KEY[key]
-        roi = ai.modelRoi(spec, create=True, volumeNode=self.aiRows[key]["input"].currentNode())
+        roi = ai.modelRoi(spec, create=True, volumeNode=self.aiInputCombo.currentNode())
         roi.GetDisplayNode().SetVisibility(True)
-        V.showBackground(self.aiRows[key]["input"].currentNode())   # place the ROI on the model's input image
+        V.showBackground(self.aiInputCombo.currentNode())   # place the ROI on the model's input image
         center = [0.0] * 3
         roi.GetCenter(center)
         slicer.modules.markups.logic().JumpSlicesToLocation(center[0], center[1], center[2], True)
@@ -2243,8 +2637,9 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onRunAi(self, key):
         case = self.controller.case
-        row = self.aiRows[key]
-        volume = row["input"].currentNode()
+        if not key:
+            return
+        volume = self.aiInputCombo.currentNode()
         if volume is None:
             slicer.util.errorDisplay("Select the input image.")
             return
@@ -2257,7 +2652,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if key in TOTALSEG_KEYS:
                 structure = TOTALSEG_KEYS[key]
                 isMRI = self._isMRI(volume)
-                labelmap, message = ai.runTotalSegmentator(volume, structure, isMRI, forceCPU)
+                quality = self.aiQualityCombo.currentData or ai.TOTALSEG_QUALITY_FULL
+                labelmap, message = ai.runTotalSegmentator(volume, structure, isMRI, forceCPU, quality)
                 name = "Tumors" if structure == W.SEGMENT_TUMOR else W.SEGMENT_ROLES[structure][1]
                 role = structure
                 if labelmap is None:
@@ -2496,7 +2892,7 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # -- Calculate from the case --
         imageBox = ctk.ctkCollapsibleButton()
-        imageBox.text = "Calculate from the dosimetry image"
+        imageBox.text = "Lung shunt fraction"
         imageLayout = qt.QVBoxLayout(imageBox)
         imageLayout.addWidget(smallGray("Counts of the dosimetry image (MAA SPECT) in the lung segment(s) and the "
                                         "whole liver of the case segmentation: LSF = lungs / (lungs + liver). "
@@ -2524,11 +2920,27 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.lsfResultNotes = styledLabel()
         self.lsfResultNotes.setTextFormat(qt.Qt.RichText)
         imageLayout.addWidget(self.lsfResultNotes)
+        # one value for both: the calculation fills it in, or the user types it (other software, planar, ...)
+        valueRow = qt.QHBoxLayout()
+        valueRow.addWidget(qt.QLabel("LSF:"))
+        self.lsfSpinBox = qt.QDoubleSpinBox()
+        self.lsfSpinBox.setRange(0.0, 100.0)
+        self.lsfSpinBox.setDecimals(2)
+        self.lsfSpinBox.setSuffix(" %")
+        self.lsfSpinBox.setToolTip("Filled in by 'Calculate LSF'; you can also type a value (e.g. from planar "
+                                   "scintigraphy or other software) and choose its source.")
+        valueRow.addWidget(self.lsfSpinBox)
+        self.lsfSourceCombo = qt.QComboBox()
+        self.lsfSourceCombo.addItem("Calculated from this image", LSF_SOURCE_IMAGE)
+        for source in LSF_SOURCES:
+            self.lsfSourceCombo.addItem(source, source)
+        self.lsfSourceCombo.setToolTip("Where the value comes from (stored with the LSF and printed in the report).")
+        valueRow.addWidget(self.lsfSourceCombo, 1)
         self.lsfUseResultButton = qt.QPushButton("Use this LSF")
-        self.lsfUseResultButton.setToolTip("Store the calculated LSF (with the lung mass below) in the case.")
-        self.lsfUseResultButton.enabled = False
-        self.lsfUseResultButton.connect("clicked()", self.onUseCalculatedLsf)
-        imageLayout.addWidget(self.lsfUseResultButton)
+        self.lsfUseResultButton.setToolTip("Store this LSF (with the lung mass below) in the case.")
+        self.lsfUseResultButton.connect("clicked()", self.onUseLsf)
+        valueRow.addWidget(self.lsfUseResultButton)
+        imageLayout.addLayout(valueRow)
         layout.addWidget(imageBox)
 
         # -- Lung mass and lung dose --
@@ -2571,25 +2983,6 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         doseLayout.addRow("Lung dose:", self.lungDoseLabel)
         layout.addWidget(doseBox)
 
-        # -- Manual --
-        manualBox = ctk.ctkCollapsibleButton()
-        manualBox.text = "Enter manually (completes this step)"
-        manualBox.collapsed = True
-        manualLayout = qt.QFormLayout(manualBox)
-        self.lsfSpinBox = qt.QDoubleSpinBox()
-        self.lsfSpinBox.setRange(0.0, 100.0)
-        self.lsfSpinBox.setDecimals(2)
-        self.lsfSpinBox.setSuffix(" %")
-        manualLayout.addRow("Lung shunt fraction:", self.lsfSpinBox)
-        self.lsfSourceCombo = qt.QComboBox()
-        for source in LSF_SOURCES:
-            self.lsfSourceCombo.addItem(source)
-        manualLayout.addRow("Source:", self.lsfSourceCombo)
-        applyButton = qt.QPushButton("Use this LSF")
-        applyButton.setToolTip("Store the value with the lung mass above.")
-        applyButton.connect("clicked()", self.onApplyManualLsf)
-        manualLayout.addRow(applyButton)
-        layout.addWidget(manualBox)
 
         # -- LSF calculator module (advanced) --
         calculatorBox = ctk.ctkCollapsibleButton()
@@ -2623,6 +3016,15 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def _refreshLsf(self):
         case = self.controller.case
         snapshot = self.controller.snapshot
+        caseKey = (case.node.GetID() if case.node is not None else "", case.param("Created"))
+        if caseKey != getattr(self, "_lsfCaseKey", None):
+            self._lsfCaseKey = caseKey
+            self._resetLsfWidgets()
+        value = case.lsfValue()
+        if value != getattr(self, "_lsfShownValue", None):   # only when the stored LSF changes (keeps typed values)
+            self._lsfShownValue = value
+            if value is not None and self._lsfResult is None:
+                self.lsfSpinBox.value = value
         segments = snapshot.segments if snapshot else []
         value = case.lsfValue()
         if case.mode == R.MODE_ABSOLUTE:
@@ -2675,12 +3077,13 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if lsfValue is None:
             self.lungDoseLabel.text = "needs the LSF"
             return
-        perGBq = L.lungDosePerGBq(lsfValue, mass)
+        factor = case.conversionFactor()
+        perGBq = L.lungDosePerGBq(lsfValue, mass, factor)
         activity = self.activitySpinBox.value
         if activity <= 0:
             self.lungDoseLabel.text = f"{perGBq:.1f} Gy per GBq (LSF {lsfValue:.2f} %, {mass:.0f} g)"
             return
-        dose = L.lungDoseGy(activity, lsfValue, mass)
+        dose = L.lungDoseGy(activity, lsfValue, mass, factor)
         color = ("#dc2626" if dose > L.LUNG_DOSE_CUMULATIVE_LIMIT_GY else
                  "#d97706" if dose > L.LUNG_DOSE_SESSION_LIMIT_GY else "#16a34a")
         self.lungDoseLabel.text = (f"<b style='color:{color}'>{dose:.1f} Gy</b> ({perGBq:.1f} Gy/GBq; limits commonly "
@@ -2689,7 +3092,6 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def _showLsfResult(self, result):
         self._lsfResult = result
-        self.lsfUseResultButton.enabled = result is not None
         self.lsfResultsTable.visible = result is not None
         if result is None:
             self.lsfResultsTable.setRowCount(0)
@@ -2716,6 +3118,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                          "liver.")
         notes.append("Check the lung and liver outlines on the fused views, then press 'Use this LSF'.")
         self.lsfResultNotes.text = "<br>".join(notes)
+        self.lsfSpinBox.value = round(result["lsfPercent"], 2)
+        self.lsfSourceCombo.setCurrentIndex(max(0, self.lsfSourceCombo.findData(LSF_SOURCE_IMAGE)))
         self._refreshLungDose()
 
     def onCalculateLsf(self):
@@ -2792,6 +3196,40 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onApplyManualLsf(self):
         self.controller.case.setLsf(self.lsfSpinBox.value, self.lsfSourceCombo.currentText, self.lungMassSpinBox.value)
+
+    def onUseLsf(self):
+        """The value of the LSF box: the calculated one (with its details) unless the user changed it or chose
+        another source."""
+        source = self.lsfSourceCombo.currentData
+        result = self._lsfResult
+        if source == LSF_SOURCE_IMAGE:
+            if result is None:
+                slicer.util.warningDisplay("Calculate the LSF first, or choose where the typed value comes from.")
+                return
+            if abs(self.lsfSpinBox.value - round(result["lsfPercent"], 2)) < 0.005:
+                self.onUseCalculatedLsf()
+                return
+            value = self.lsfSpinBox.value
+            self.controller.case.setLsf(value, "Calculated from the image, edited by hand",
+                                        self.lungMassSpinBox.value, L.detailsJson(result, self._lsfResultKey))
+            self._showLsfResult(None)
+            self.lsfResultNotes.text = f"LSF {value:.2f} % (edited) stored in the case."
+            return
+        self.onApplyManualLsf()
+        self.lsfResultNotes.text = f"LSF {self.lsfSpinBox.value:.2f} % ({self.lsfSourceCombo.currentText}) stored."
+
+    def _resetLsfWidgets(self):
+        """A new case (e.g. after closing the scene): nothing of the previous patient stays on the LSF step."""
+        self._showLsfResult(None)
+        self._lsfResultKey = None
+        self.lsfResultNotes.text = ""
+        self.lungMassNote.text = ""
+        self.lungMassSpinBox.value = L.DEFAULT_LUNG_MASS_G
+        self.activitySpinBox.value = 0.0
+        self.lsfSpinBox.value = 0.0
+        self.lsfSourceCombo.setCurrentIndex(0)
+        self.lsfClipCheck.checked = True
+        self._lsfShownValue = None
 
     def onSkipLsf(self):
         case = self.controller.case
@@ -2893,6 +3331,7 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             filled.append(f"isodose set ({preset})")
         check, fields = [], []
         if hasattr(widget, "setDoseMethod"):
+            filled.append(f"radionuclide {DK.NUCLIDES[case.doseNuclide]['label']}")
             filled.append(f"dose calculation method ({DK.METHOD_SHORT_LABELS[case.doseMethod]})")
             if case.doseMethod == DK.METHOD_VOXEL_S:
                 check.append(f"<b>Voxel S (experimental)</b> with the {DK.NUCLIDES[case.doseNuclide]['label']} "
@@ -2968,7 +3407,7 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.summaryBrowser = qt.QTextBrowser()
         self.summaryBrowser.setMinimumHeight(320)
         layout.addWidget(self.summaryBrowser)
-        row = qt.QHBoxLayout()
+        row = qt.QGridLayout()   # 2 x 2: four buttons in one row kept the panel wide
         reportButton = qt.QPushButton("Save dosimetry report (RTF)...")
         reportButton.setToolTip("Saves the report of the last calculation from the dosimetry module.")
         reportButton.connect("clicked()", self.onSaveReport)
@@ -2979,11 +3418,11 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         sceneButton.connect("clicked()", lambda: slicer.app.ioManager().openSaveDataDialog())
         copyButton = qt.QPushButton("Copy summary")
         copyButton.connect("clicked()", lambda: qt.QApplication.clipboard().setText(self.summaryBrowser.toPlainText()))
-        row.addWidget(reportButton)
+        row.addWidget(reportButton, 0, 0)
         if hasattr(qt, "QPdfWriter") or hasattr(qt, "QPrinter"):   # Qt only, no extra library
-            row.addWidget(pdfReportButton)
-        row.addWidget(sceneButton)
-        row.addWidget(copyButton)
+            row.addWidget(pdfReportButton, 0, 1)
+        row.addWidget(sceneButton, 1, 0)
+        row.addWidget(copyButton, 1, 1)
         layout.addLayout(row)
         layout.addWidget(smallGray("A consolidated case report (registration, segment provenance, LSF, dosimetry and "
                                    "all warnings) is planned; for now the dosimetry module's report is saved."))
