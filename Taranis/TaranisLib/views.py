@@ -51,10 +51,13 @@ FUNCTIONAL_COLORMAP = "Inferno"
 
 SEGMENTATION_3D_ATTRIBUTE = "Taranis.Segmentation3D"       # on the extra display node of the 3D view
 SEGMENTATION_FUSED_ATTRIBUTE = "Taranis.SegmentationFused" # on the extra display node of the fused views (outlines)
-EXTRA_DISPLAY_ATTRIBUTES = (SEGMENTATION_3D_ATTRIBUTE, SEGMENTATION_FUSED_ATTRIBUTE)
+DOSIMETRY_OUTLINE_ATTRIBUTE = "Taranis.DosimetryOutlines"  # extra display node of the dosimetry results (dosimetry.py)
+EXTRA_DISPLAY_ATTRIBUTES = (SEGMENTATION_3D_ATTRIBUTE, SEGMENTATION_FUSED_ATTRIBUTE, DOSIMETRY_OUTLINE_ATTRIBUTE)
 SAVED_VIEWS_ATTRIBUTE = "Taranis.SavedViewNodeIDs"         # on the main display node while the layout is shown
 SAVED_FILL_ATTRIBUTE = "Taranis.SavedFillOpacity"          # idem: 2D fill opacity before the layout
 FILL_OPACITY_2D = 0.2                                      # segment fill in the reference slice views
+SAVED_SEGMENT_FILL_ATTRIBUTE = "Taranis.SavedSegmentFill"  # {segmentID: 2D fill opacity} changed by the layout
+OUTLINE_ONLY_ROLES = (W.SEGMENT_LIVER,)                    # outline only (no fill) in the reference slice views
 # Wireframe opacity per role, as in the dosimetry modules (dense meshes: low opacity)
 SEGMENT_3D_OPACITY = {W.SEGMENT_LIVER: 0.03, W.SEGMENT_PERFUSED: 0.05, W.SEGMENT_TUMOR: 0.10, W.SEGMENT_VIABLE: 0.10,
                       W.SEGMENT_LUNGS: 0.03, W.SEGMENT_OTHER: 0.05, "": 0.05}
@@ -594,6 +597,46 @@ def resetThreeDView(viewNode, rotate=True):
             return
 
 
+def styleSegmentation2D(segmentationNode, roles):
+    """Whole liver as outline only (2D fill opacity 0) in the reference slice views; the other segments keep the
+    layout's fill. roles: {segmentID: role}. Display only: the Segment Editor effects (Fill between slices, Logical
+    operators, masking) use the segment visibility and the label maps, not the fill opacity. The previous opacities
+    are restored by leaveLayout (and when a segment is no longer the whole liver)."""
+    displayNode = _mainDisplayNode(segmentationNode)
+    if displayNode is None:
+        return
+    try:
+        saved = json.loads(displayNode.GetAttribute(SAVED_SEGMENT_FILL_ATTRIBUTE) or "{}")
+    except ValueError:
+        saved = {}
+    changed = False
+    for segmentID, role in roles.items():
+        if role in OUTLINE_ONLY_ROLES:
+            if segmentID not in saved:
+                saved[segmentID] = displayNode.GetSegmentOpacity2DFill(segmentID)
+                changed = True
+            if displayNode.GetSegmentOpacity2DFill(segmentID) != 0.0:
+                displayNode.SetSegmentOpacity2DFill(segmentID, 0.0)
+        elif segmentID in saved:
+            displayNode.SetSegmentOpacity2DFill(segmentID, float(saved.pop(segmentID)))
+            changed = True
+    if changed:
+        displayNode.SetAttribute(SAVED_SEGMENT_FILL_ATTRIBUTE, json.dumps(saved))
+
+
+def _restoreSegmentFill(displayNode):
+    try:
+        saved = json.loads(displayNode.GetAttribute(SAVED_SEGMENT_FILL_ATTRIBUTE) or "{}")
+    except ValueError:
+        saved = {}
+    segmentationNode = displayNode.GetDisplayableNode()
+    segmentation = segmentationNode.GetSegmentation() if segmentationNode is not None else None
+    for segmentID, opacity in saved.items():
+        if segmentation is not None and segmentation.GetSegment(segmentID) is not None:
+            displayNode.SetSegmentOpacity2DFill(segmentID, float(opacity))
+    displayNode.RemoveAttribute(SAVED_SEGMENT_FILL_ATTRIBUTE)
+
+
 def leaveLayout(segmentationNode):
     """Restore the segmentation's view list and hide the extra 3D and fused display nodes (the layout stays as it is)."""
     if segmentationNode is None or segmentationNode.GetScene() is None:
@@ -608,6 +651,8 @@ def leaveLayout(segmentationNode):
         if savedFill:
             displayNode.SetOpacity2DFill(float(savedFill))
             displayNode.RemoveAttribute(SAVED_FILL_ATTRIBUTE)
+        if displayNode is not None and displayNode.GetAttribute(SAVED_SEGMENT_FILL_ATTRIBUTE):
+            _restoreSegmentFill(displayNode)
         extra = segmentation3DDisplayNode(segmentationNode, create=False)
         if extra is not None:
             extra.SetVisibility(False)

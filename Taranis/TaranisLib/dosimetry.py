@@ -201,6 +201,14 @@ COMBINED_VIABLE_NAME = "All viable tumors (combined)"
 
 # Top-left 3D view: only these roles get a wireframe model, with this opacity
 SEGMENT_MODEL_OPACITY = {"liver": 0.03, "perfused": 0.05, CATEGORY_TUMOR: 0.10, CATEGORY_VIABLE: 0.10}
+# Slice views of the results: outlines (no fill) of these roles only; the patient-relative module adds the perfused
+# volumes (DosimetryLogicBase.SLICE_OUTLINE_ROLES). Normal tissue, others and uncategorized segments are not drawn.
+SLICE_OUTLINE_ROLES = ("liver", CATEGORY_TUMOR, CATEGORY_VIABLE, CATEGORY_LUNGS)
+# Extra display node of the segmentation for the results slice views. The segmentation's own (first) display node is
+# left alone: the Segment Editor (Fill between slices, Logical operators, masking by visible segments) and the
+# Taranis Segmentation step work with it, so hiding segments or the fill here never changes their behaviour.
+DOSIMETRY_OUTLINE_ATTRIBUTE = "Taranis.DosimetryOutlines"
+ROLE_SEGMENT_OUTLINES = "SegmentOutlines"
 FUSION_OPACITY = 0.5
 
 # Display window presets of the slice views ("Display windowing" box).
@@ -1292,6 +1300,40 @@ def migrateLegacyViewIDs(views):
             if viewID not in updated:
                 updated.append(viewID)
         displayNode.SetViewNodeIDs(updated)
+
+
+def dosimetryOutlineDisplayNode(segmentationNode, create=True):
+    """Extra display node of the segmentation for the results slice views (outlines of the shown roles only).
+    Created after the segmentation's own display node, so it is never its first one (GetDisplayNode)."""
+    for index in range(segmentationNode.GetNumberOfDisplayNodes()):
+        displayNode = segmentationNode.GetNthDisplayNode(index)
+        if displayNode is not None and displayNode.GetAttribute(DOSIMETRY_OUTLINE_ATTRIBUTE):
+            return displayNode
+    if not create:
+        return None
+    segmentationNode.CreateDefaultDisplayNodes()   # the segmentation's own display node first
+    displayNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationDisplayNode", "Taranis dosimetry outlines")
+    displayNode.SetAttribute(DOSIMETRY_OUTLINE_ATTRIBUTE, "1")
+    displayNode.SetAttribute(ROLE_ATTRIBUTE, ROLE_SEGMENT_OUTLINES)   # skipped by excludeForeignRenderings
+    segmentationNode.AddAndObserveDisplayNodeID(displayNode.GetID())
+    return displayNode
+
+
+def removeViewsFromDisplayNode(displayNode, viewNodeIDs):
+    """Take the given views out of a display node's view list. An empty list (all views) and a list of only these
+    views (earlier versions showed the segmentation only in the results views) become all the other views."""
+    targets = {viewID for viewID in viewNodeIDs if viewID}
+    if displayNode is None or not targets:
+        return
+    current = _viewIDs(displayNode)
+    if current and not targets.intersection(current):
+        return
+    base = current if set(current) - targets else [
+        node.GetID() for className in ("vtkMRMLViewNode", "vtkMRMLSliceNode")
+        for node in slicer.util.getNodesByClass(className)]
+    remaining = [viewID for viewID in base if viewID not in targets]
+    if remaining:
+        displayNode.SetViewNodeIDs(remaining)
 
 
 def removeTaggedNodes(role):
@@ -3145,6 +3187,7 @@ class DosimetryLogicBase(ScriptedLoadableModuleLogic):
     """Logic methods identical in both dosimetry modules; each module's logic derives from it."""
 
     SLICE_FIELD_OF_VIEW_MM = 300.0
+    SLICE_OUTLINE_ROLES = SLICE_OUTLINE_ROLES   # roles outlined in the results slice views
 
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
@@ -3155,6 +3198,7 @@ class DosimetryLogicBase(ScriptedLoadableModuleLogic):
         self.segmentAnnotations = None  # SliceSegmentAnnotations of the last calculation
         self.segmentAnnotationsVisible = True
         self.segmentOutlineThickness = DEFAULT_SEGMENT_OUTLINE_THICKNESS
+        self.segmentOutlinesVisible = True   # segment outlines in the results slice views
         self.isodoseLineThickness = DEFAULT_ISODOSE_LINE_THICKNESS
         self.outlinedSegmentationNode = None  # segmentation shown by the last calculation
         self.lastLegendLevels = []  # [(level Gy, rgb)] of the isodose legend (saved with the results)
@@ -3238,20 +3282,8 @@ class DosimetryLogicBase(ScriptedLoadableModuleLogic):
         removeTaggedNodes(ROLE_SEGMENT_MODEL)
         folderID = recreateFolder(SEGMENT_MODEL_FOLDER)
         segmentationNode.CreateClosedSurfaceRepresentation()
-        # 3D: the exported models replace the segmentation. 2D: 3 px outlines + faint (0.05) fill.
-        segmentationNode.CreateDefaultDisplayNodes()
-        segDisplayNode = segmentationNode.GetDisplayNode()
-        segDisplayNode.SetVisibility(True)
-        segDisplayNode.SetVisibility3D(False)
-        segDisplayNode.SetVisibility2DFill(True)
-        segDisplayNode.SetOpacity2DFill(0.05)
-        segDisplayNode.SetVisibility2DOutline(True)
-        segDisplayNode.SetOpacity2DOutline(1.0)
-        segDisplayNode.SetSliceIntersectionThickness(self.segmentOutlineThickness)
-        self.outlinedSegmentationNode = segmentationNode
-        segDisplayNode.RemoveAllViewNodeIDs()
-        for sliceViewID in views["slices"]:
-            segDisplayNode.AddViewNodeID(sliceViewID)
+        # 3D: the exported models replace the segmentation. 2D: outlines only, no fill (see showSliceOutlines)
+        self.showSliceOutlines(segmentationNode, segmentRoles, views)
 
         segmentation = segmentationNode.GetSegmentation()
         for segmentID, name in segmentList(segmentationNode):
@@ -3302,12 +3334,52 @@ class DosimetryLogicBase(ScriptedLoadableModuleLogic):
         self._updateAnnotationReservedArea()  # legend size may have changed
         return created
 
+    def showSliceOutlines(self, segmentationNode, segmentRoles, views):
+        """Segments in the results slice views: outlines without fill, only the roles of SLICE_OUTLINE_ROLES (whole
+        liver, tumours, viable tumours, lungs; perfused volumes in the patient-relative module), on an extra display
+        node. The segmentation's own display node is only taken out of these views, so the Segment Editor and the
+        Segmentation step (segment visibility, fill, Fill between slices) are not affected."""
+        segmentationNode.CreateDefaultDisplayNodes()
+        mainDisplayNode = segmentationNode.GetDisplayNode()
+        resultViews = list(views.get("slices", [])) + [views.get("segments3D"), views.get("isodose3D")]
+        removeViewsFromDisplayNode(mainDisplayNode, resultViews)
+        displayNode = dosimetryOutlineDisplayNode(segmentationNode)
+        wasModifying = displayNode.StartModify()
+        displayNode.SetViewNodeIDs(list(views.get("slices", [])))
+        displayNode.SetVisibility(self.segmentOutlinesVisible)
+        displayNode.SetVisibility2D(True)
+        displayNode.SetVisibility3D(False)
+        displayNode.SetVisibility2DFill(False)
+        displayNode.SetOpacity2DFill(0.0)
+        displayNode.SetVisibility2DOutline(True)
+        displayNode.SetOpacity2DOutline(1.0)
+        displayNode.SetOpacity(1.0)
+        displayNode.SetSliceIntersectionThickness(self.segmentOutlineThickness)
+        categories = loadSegmentCategories(segmentationNode)   # segments without a result row (e.g. the lungs in
+        for segmentID, _ in segmentList(segmentationNode):    # the patient-relative module) keep their category
+            role = segmentRoles.get(segmentID) or categories.get(segmentID)
+            displayNode.SetSegmentVisibility(segmentID, role in self.SLICE_OUTLINE_ROLES)
+        displayNode.EndModify(wasModifying)
+        self.outlinedSegmentationNode = segmentationNode
+
+    def setSegmentOutlinesVisible(self, visible):
+        """Show / hide the segment outlines in the results slice views ("Display windowing" box)."""
+        self.segmentOutlinesVisible = bool(visible)
+        node = self.outlinedSegmentationNode
+        if node is None or not slicer.mrmlScene.IsNodePresent(node):
+            return
+        displayNode = dosimetryOutlineDisplayNode(node, create=False)
+        if displayNode is not None:
+            displayNode.SetVisibility(self.segmentOutlinesVisible)
+
     def setSegmentOutlineThickness(self, thickness):
         """Segment outline thickness (px) in the slice views; updates the last calculation's segmentation."""
         self.segmentOutlineThickness = max(1, int(thickness))
         node = self.outlinedSegmentationNode
-        if node is not None and slicer.mrmlScene.IsNodePresent(node) and node.GetDisplayNode():
-            node.GetDisplayNode().SetSliceIntersectionThickness(self.segmentOutlineThickness)
+        if node is not None and slicer.mrmlScene.IsNodePresent(node):
+            displayNode = dosimetryOutlineDisplayNode(node, create=False)
+            if displayNode is not None:
+                displayNode.SetSliceIntersectionThickness(self.segmentOutlineThickness)
 
     def setIsodoseLineThickness(self, thickness):
         """Isodose line thickness (px) in the isodose slice view; updates the existing isodose surfaces."""
@@ -3768,6 +3840,7 @@ RESULTS_PANEL_HEIGHT = 280   # px, first height of the results panel below the v
 RESULTS_PANEL_FONT_SCALE = 0.75   # its text size relative to the module panel
 
 __all__ = [
+    "SLICE_OUTLINE_ROLES",
     "ISODOSE_COLORS",
     "ISODOSE_PRESETS",
     "D_METRICS",

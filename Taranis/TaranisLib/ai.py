@@ -74,13 +74,14 @@ class ModelSpec:
 
 
 MODELS = [
-    ModelSpec("liver_ct", "Whole liver (CT)", "Liver_SwinUNETR24.pth", INPUT_CT, "Whole liver", W.SEGMENT_LIVER,
-              description="Whole liver on a CT (also non-contrast or low-dose CT of a SPECT/CT), inside an ROI "
-                          "around the liver.", roiSizeMM=(260.0, 240.0, 240.0),
+    ModelSpec("liver_ct", "Whole liver (non-contrast CT)", "Liver_SwinUNETR24.pth", INPUT_CT, "Whole liver", W.SEGMENT_LIVER,
+              description="Whole liver on a non-contrast CT (e.g. the low-dose CT of a SPECT/CT or PET/CT), "
+                          "inside an ROI around the liver. Trained on non-contrast CT: for a contrast-enhanced CT or "
+                          "an MRI use TotalSegmentator.", roiSizeMM=(260.0, 240.0, 240.0),
               sha256="ef0d0bbb576f9ce363b4f841c877996fdd5b1c78b5d084f7f4217680208c793c",
               descriptorSha256="a958d586573dc041bcc62fa2724517916da4b35a6bbda84dbb63fb5f1fa34909"),
-    ModelSpec("lungs_ct", "Lungs (CT)", "CTLUNGswin12_segmenter.pth", INPUT_CT, "Lungs", W.SEGMENT_LUNGS,
-              description="Both lungs on a CT, inside an ROI covering both lungs; used for the lung shunt fraction "
+    ModelSpec("lungs_ct", "Lungs (non-contrast CT)", "CTLUNGswin12_segmenter.pth", INPUT_CT, "Lungs", W.SEGMENT_LUNGS,
+              description="Both lungs on a non-contrast CT (e.g. the CT of a SPECT/CT), inside an ROI covering both lungs; used for the lung shunt fraction "
                           "and lung mass.", roiSizeMM=(380.0, 260.0, 320.0),
               sha256="96aba3607a0d21bf15e7a98f163dd12e4e0c20ef5e7dce1a37233115cc7a8b39",
               descriptorSha256="88a42620435735d0f5fc3c9951e9a21777ea39734ffa9a4a76560a3bf05f4041"),
@@ -582,24 +583,49 @@ TOTALSEG_QUALITY_LABELS = {TOTALSEG_QUALITY_FULL: "Full (1.5 mm, slowest)",
 TOTALSEG_FAST_TASKS = ("total", "total_mr")   # the other tasks (e.g. liver lesions) have no lower resolution model
 
 
+# Current TotalSegmentator extension: process(..., quality="normal" | "fast" | "faster", ...); older versions had
+# the boolean arguments fast= (and fastest=).
+TOTALSEG_QUALITY_ARGUMENT = {TOTALSEG_QUALITY_FULL: "normal", TOTALSEG_QUALITY_FAST: "fast",
+                             TOTALSEG_QUALITY_FASTEST: "faster"}
+
+
 def _totalSegmentatorParameters():
+    """Parameters of TotalSegmentatorLogic.process ({} when the extension cannot be imported, e.g. not loaded
+    yet). Read from the class: no logic is created."""
     try:
         import inspect
         from TotalSegmentator import TotalSegmentatorLogic
-        return inspect.signature(TotalSegmentatorLogic().process).parameters
+        return inspect.signature(TotalSegmentatorLogic.process).parameters
     except Exception:
         return {}
 
 
 def totalSegmentatorQualities():
-    """Qualities the installed TotalSegmentator extension offers, best first."""
+    """Qualities the installed TotalSegmentator extension offers, best first. All three when its arguments cannot
+    be read yet (the run then uses the closest quality the extension has)."""
     parameters = _totalSegmentatorParameters()
+    if not parameters or "quality" in parameters:
+        return [TOTALSEG_QUALITY_FULL, TOTALSEG_QUALITY_FAST, TOTALSEG_QUALITY_FASTEST]
     qualities = [TOTALSEG_QUALITY_FULL]
     if "fast" in parameters:
         qualities.append(TOTALSEG_QUALITY_FAST)
     if "fastest" in parameters:
         qualities.append(TOTALSEG_QUALITY_FASTEST)
     return qualities
+
+
+def totalSegmentatorQualityKwargs(parameters, quality):
+    """Keyword arguments of TotalSegmentatorLogic.process for a quality, for the current (quality=) and the older
+    (fast= / fastest=) extension."""
+    if "quality" in parameters:
+        return {"quality": TOTALSEG_QUALITY_ARGUMENT.get(quality, "normal")}
+    kwargs = {}
+    if "fast" in parameters:
+        kwargs["fast"] = quality in (TOTALSEG_QUALITY_FAST, TOTALSEG_QUALITY_FASTEST) and not (
+            quality == TOTALSEG_QUALITY_FASTEST and "fastest" in parameters)
+    if "fastest" in parameters:
+        kwargs["fastest"] = quality == TOTALSEG_QUALITY_FASTEST
+    return kwargs
 
 
 def totalSegmentatorSupportsQuality(structure, isMRI):
@@ -626,12 +652,7 @@ def runTotalSegmentator(inputVolume, structure, isMRI, forceCPU=False, quality=T
         kwargs["cpu"] = bool(forceCPU)
     if task not in TOTALSEG_FAST_TASKS:
         quality = TOTALSEG_QUALITY_FULL
-    if "fast" in parameters:
-        kwargs["fast"] = quality == TOTALSEG_QUALITY_FAST
-    if "fastest" in parameters:
-        kwargs["fastest"] = quality == TOTALSEG_QUALITY_FASTEST
-    elif quality == TOTALSEG_QUALITY_FASTEST and "fast" in parameters:
-        kwargs["fast"] = True
+    kwargs.update(totalSegmentatorQualityKwargs(parameters, quality))
     output = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", "Taranis TotalSegmentator")
     try:
         start = time.time()

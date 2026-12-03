@@ -49,7 +49,6 @@ PLANNING_MODULE = "CBCTPlanning"
 SAMPLE_DATA = [("RadioembolizationDosimetry2", "CT + Tc-99m MAA SPECT (patient-relative)"),
                ("RadioembolizationDosimetry1", "MRI + Y-90 PET (absolute)")]
 SETTING_TOTALSEG_QUALITY = "Taranis/TotalSegmentatorQuality"
-CORRECTION_PAIRS = [(R.ROLE_DOSIMETRY, R.ROLE_DOSIMETRY_ANATOMY), (R.ROLE_METABOLIC, R.ROLE_METABOLIC_ANATOMY)]
 DOCK_FONT_SCALE = 0.85   # text of the bottom panel relative to the application font
 DOCK_HEIGHT = 250   # px, first height of the bottom panel of the Segmentation step
 SETTING_PERFUSED_PERCENT = "Taranis/PerfusedUptakePercentOfMax"   # new key: default changed from 15 to 5 %
@@ -591,6 +590,11 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             V.styleSegmentation3D(segmentationNode, viewNode.GetID(), roles, candidates)
         except Exception as e:
             logging.warning(f"Taranis: could not show the segments in 3D: {e}")
+        try:
+            # whole liver: outline only (a candidate keeps its fill while it is evaluated)
+            V.styleSegmentation2D(segmentationNode, {i: r for i, r in roles.items() if i not in candidates})
+        except Exception as e:
+            logging.warning(f"Taranis: could not style the segments in 2D: {e}")
         # a new (non-empty) segment: centre the 3D view on all segments once its surface is there
         # (also the first segment: the view was centred on an empty scene, e.g. before the first AI result)
         filled = {segment.segmentID for segment in snapshot.segments if segment.voxels}
@@ -1164,7 +1168,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         treatmentLayout.addRow("Administration:", dateRow)
         treatmentLayout.addRow(smallGray("The administration time will be used to fill in the time since treatment "
                                          "in absolute dosimetry."))
-        layout.addWidget(treatmentBox)
+        # Treatment and processing mode first: the scenario and mode frame how the roles below are read.
+        layout.insertWidget(layout.indexOf(rolesBox), treatmentBox)
 
     def _refreshData(self):
         case = self.controller.case
@@ -1353,24 +1358,29 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def _buildRegistrationPage(self, layout):
         self.primarySpaceLabel = styledLabel()
         layout.addWidget(self.primarySpaceLabel)
+        # SPECT/PET acquired together with a CT/MRI (PET/CT, SPECT/CT): no registration needed, but breathing or
+        # patient motion between the two can be corrected by hand (EasyReg, move / rotate handles switched on)
+        self.correctionBox = qt.QGroupBox("Motion correction (images acquired together)")
+        correctionLayout = qt.QVBoxLayout(self.correctionBox)
+        correctionLayout.setSpacing(3)
+        self.correctionButtons = {}   # functional role -> button; its anatomical image is set by the refresh
+        self._correctionTargets = {}
+        for functionalRole in FUNCTIONAL_ROLES:
+            button = qt.QPushButton()
+            button.setToolTip("Opens EasyReg with the move / rotate handles already switched on, on the SPECT/PET, "
+                              "with the CT/MRI it was acquired with as reference: drag the handles to correct a "
+                              "breathing or patient-motion shift, then Harden transform in EasyReg.")
+            button.connect("clicked()", lambda f=functionalRole: self.onCorrectAlignment(
+                f, self._correctionTargets.get(f)))
+            correctionLayout.addWidget(button)
+            self.correctionButtons[functionalRole] = button
+        correctionLayout.addWidget(smallGray("Optional: only when the SPECT/PET is visibly shifted against its CT."))
+        layout.addWidget(self.correctionBox)
         self.jobsBox = qt.QWidget()
         self.jobsLayout = qt.QVBoxLayout(self.jobsBox)
         self.jobsLayout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.jobsBox)
         self.jobWidgets = {}
-        # already aligned pairs (acquired together or registered) can still be corrected by hand
-        self.correctionBox = qt.QGroupBox("Correct an existing alignment")
-        correctionLayout = qt.QVBoxLayout(self.correctionBox)
-        correctionLayout.setSpacing(3)
-        self.correctionButtons = {}
-        for functionalRole, anatomyRole in CORRECTION_PAIRS:
-            button = qt.QPushButton()
-            button.setToolTip("Opens EasyReg with the move / rotate handles on the functional image, its own CT/MRI "
-                              "as reference (e.g. a SPECT/CT with a breathing or patient-motion shift).")
-            button.connect("clicked()", lambda f=functionalRole, a=anatomyRole: self.onCorrectAlignment(f, a))
-            correctionLayout.addWidget(button)
-            self.correctionButtons[(functionalRole, anatomyRole)] = button
-        layout.addWidget(self.correctionBox)
         self.skipRegistrationCheckBox = qt.QCheckBox("Skip registration (images are already aligned, or not needed)")
         self.skipRegistrationCheckBox.setToolTip("You are warned if an image still needs registration, but you can "
                                                  "continue.")
@@ -1395,13 +1405,20 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                            f"({R.ROLE_INFO[snapshot.primaryRole][0].lower()}). Segmentations are "
                                            "drawn in this space.")
             jobs = snapshot.jobs
+        pairs = dict(W.motionCorrectionPairs(snapshot.roles, snapshot.primaryRole)) if snapshot is not None else {}
+        self._correctionTargets = pairs
         anyPair = False
-        for (functionalRole, anatomyRole), button in self.correctionButtons.items():
-            functional, anatomy = case.roleNode(functionalRole), case.roleNode(anatomyRole)
-            button.visible = functional is not None and anatomy is not None and functional is not anatomy
-            if button.visible:
+        for functionalRole, button in self.correctionButtons.items():
+            anatomyRole = pairs.get(functionalRole)
+            functional = case.roleNode(functionalRole)
+            anatomy = case.roleNode(anatomyRole) if anatomyRole else None
+            # decide from the pair, never from button.visible: it reads isVisible(), which is False while the
+            # (hidden) box is hidden, so the box would never be shown again
+            show = functional is not None and anatomy is not None and functional is not anatomy
+            button.setVisible(show)
+            if show:
                 anyPair = True
-                button.text = f"Correct {functional.GetName()} on {anatomy.GetName()}"
+                button.text = f"Correct motion: {functional.GetName()} on {anatomy.GetName()}"
         self.correctionBox.visible = anyPair
         key = tuple((job.key, job.path, job.movingRole, job.fixedRole) for job in jobs)
         if key != self._jobsKey:
@@ -1449,7 +1466,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if not jobs:
             box = qt.QGroupBox("Nothing to register")
             boxLayout = qt.QVBoxLayout(box)
-            boxLayout.addWidget(styledLabel("All assigned images are in the space of the dosimetry image."))
+            boxLayout.addWidget(styledLabel("All assigned images are in the space of the dosimetry image. Motion "
+                                            "between a SPECT/PET and its CT can still be corrected above."))
             self.jobsLayout.addWidget(box)
             self.jobWidgets["_none"] = {"box": box}
             return
@@ -1495,6 +1513,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onCorrectAlignment(self, functionalRole, anatomyRole):
         case = self.controller.case
+        if not anatomyRole:
+            return
         functional, anatomy = case.roleNode(functionalRole), case.roleNode(anatomyRole)
         if functional is None or anatomy is None:
             return
@@ -1848,12 +1868,13 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.aiInputCombo = nodeComboBox(["vtkMRMLScalarVolumeNode"], "Input image of the model (chosen from the "
                                          "imaging roles; change it if needed).")
         self.aiInputCombo.renameEnabled = False
-        grid.addWidget(qt.QLabel("Structure:"), 0, 0)
-        grid.addWidget(self.aiStructureCombo, 0, 1)
-        grid.addWidget(qt.QLabel("Model:"), 1, 0)
-        grid.addWidget(self.aiModelCombo, 1, 1)
-        grid.addWidget(qt.QLabel("Input:"), 2, 0)
-        grid.addWidget(self.aiInputCombo, 2, 1)
+        # input image first, then the structure, then the model (the model follows the image: MRI -> TotalSegmentator)
+        grid.addWidget(qt.QLabel("Input:"), 0, 0)
+        grid.addWidget(self.aiInputCombo, 0, 1)
+        grid.addWidget(qt.QLabel("Structure:"), 1, 0)
+        grid.addWidget(self.aiStructureCombo, 1, 1)
+        grid.addWidget(qt.QLabel("Model:"), 2, 0)
+        grid.addWidget(self.aiModelCombo, 2, 1)
         self.aiDownloadButton = qt.QPushButton("Download")
         self.aiDownloadButton.setToolTip("Download the model from the Taranis GitHub release.")
         self.aiDownloadButton.connect("clicked()", lambda: self.onDownloadModel(self._aiKey()))
@@ -1864,9 +1885,9 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.aiRunButton = qt.QPushButton("Run")
         self.aiRunButton.setStyleSheet("font-weight: bold;")
         self.aiRunButton.connect("clicked()", lambda: self.onRunAi(self._aiKey()))
-        grid.addWidget(self.aiDownloadButton, 0, 2)
-        grid.addWidget(self.aiRoiButton, 1, 2)
-        grid.addWidget(self.aiRunButton, 2, 2)
+        grid.addWidget(self.aiDownloadButton, 2, 2)
+        grid.addWidget(self.aiRoiButton, 3, 2)
+        grid.addWidget(self.aiRunButton, 4, 2)
         layout.addLayout(grid)
         self.aiRoiLabel = styledLabel("", wordWrap=False)
         self.aiRoiLabel.setTextFormat(qt.Qt.RichText)
@@ -1875,11 +1896,11 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         layout.addWidget(self.aiInfoLabel)
         self.aiStructureCombo.connect("currentIndexChanged(int)", self._fillAiModels)
         self.aiModelCombo.connect("currentIndexChanged(int)", self.onAiModelChanged)
-        self.aiInputCombo.connect("currentNodeChanged(vtkMRMLNode*)", lambda node: self._refreshAiPanel())
+        self.aiInputCombo.connect("currentNodeChanged(vtkMRMLNode*)", self.onAiInputChanged)
         self._fillAiModels()
         self.aiCpuCheck = qt.QCheckBox("Run on the CPU")
         self.aiCpuCheck.setToolTip("Slower; use when the GPU memory is too small.")
-        grid.addWidget(self.aiCpuCheck, 4, 1, 1, 2)
+        grid.addWidget(self.aiCpuCheck, 4, 1)
         self.aiQualityLabel = qt.QLabel("Quality:")
         self.aiQualityCombo = qt.QComboBox()
         savedQuality = settingText(SETTING_TOTALSEG_QUALITY, ai.TOTALSEG_QUALITY_FULL)
@@ -2340,9 +2361,46 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def _aiModelLabel(self, key):
         if key in TOTALSEG_KEYS:
-            return "TotalSegmentator (CT or MRI)"
+            return "TotalSegmentator (CT with or without contrast, or MRI)"
         spec = ai.MODELS_BY_KEY[key]
-        return "Taranis model (FDG PET)" if spec.inputKind == ai.INPUT_PET else "Taranis model (CT)"
+        return "Taranis model (FDG PET)" if spec.inputKind == ai.INPUT_PET else "Taranis model (non-contrast CT)"
+
+    def _aiInputSuits(self, key, volume):
+        """Whether volume is a usable input of the model: FDG PET for the PET model, a CT (not MRI) for the
+        Taranis CT models, a CT or MRI for TotalSegmentator."""
+        if volume is None or not key:
+            return False
+        try:
+            functional = R.isFunctional(volumeInfo(volume))
+        except Exception:
+            functional = False
+        case = self.controller.case if self.controller.isActive else None
+        if case is not None:
+            for role, node in case.roleNodes().items():
+                if node is volume and case.roleType(role):
+                    functional = R.isFunctionalType(case.roleType(role))
+                    break
+        if key == "tumor_fdg":
+            return functional
+        if functional:
+            return False
+        return key in TOTALSEG_KEYS or not self._isMRI(volume)
+
+    def _selectModelForInput(self):
+        """An MRI input: the TotalSegmentator model (the Taranis models are trained on non-contrast CT / PET)."""
+        volume = self.aiInputCombo.currentNode()
+        if volume is None or self._aiKey() in TOTALSEG_KEYS or not self._isMRI(volume):
+            return
+        for index in range(self.aiModelCombo.count):
+            if self.aiModelCombo.itemData(index) in TOTALSEG_KEYS:
+                wasBlocked = self.aiModelCombo.blockSignals(True)
+                self.aiModelCombo.setCurrentIndex(index)
+                self.aiModelCombo.blockSignals(wasBlocked)
+                return
+
+    def onAiInputChanged(self, node=None):
+        self._selectModelForInput()   # an MRI: TotalSegmentator (signals blocked: the input is kept)
+        self._refreshAiPanel()
 
     def _aiDescription(self, key):
         return TOTALSEG_DESCRIPTIONS[key] if key in TOTALSEG_KEYS else ai.MODELS_BY_KEY[key].description
@@ -2354,13 +2412,16 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for key in keys:
             self.aiModelCombo.addItem(self._aiModelLabel(key), key)
         self.aiModelCombo.blockSignals(False)
+        self._selectModelForInput()   # MRI input: TotalSegmentator rather than the CT model
         self.onAiModelChanged()
 
     def onAiModelChanged(self, *args):
-        """A new model: its input image is chosen again from the imaging roles."""
+        """A new model: the input image is kept when it suits the model, otherwise chosen again from the imaging
+        roles (then an MRI input selects the MRI-capable model)."""
         case = self.controller.case if self.controller.isActive else None
-        if case is not None:
-            default = self._defaultAiInput(case, self._aiKey())
+        key = self._aiKey()
+        if case is not None and not self._aiInputSuits(key, self.aiInputCombo.currentNode()):
+            default = self._defaultAiInput(case, key)
             if default is not None:
                 self.aiInputCombo.setCurrentNode(default)
         self._refreshAiPanel()
@@ -2371,7 +2432,7 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._aiDefaultsKey = rolesKey
             default = self._defaultAiInput(case, self._aiKey())
             if default is not None:
-                self.aiInputCombo.setCurrentNode(default)
+                self.aiInputCombo.setCurrentNode(default)   # onAiInputChanged: MRI -> TotalSegmentator model
         self._refreshAiPanel()
 
     def _refreshAiPanel(self):
@@ -2432,7 +2493,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return case.roleNode(R.ROLE_METABOLIC)
         if key in TOTALSEG_KEYS:
             return ofType([R.ROLE_REFERENCE] + anatomical, (R.TYPE_CT, R.TYPE_MRI))
-        return ofType(anatomical, (R.TYPE_CT,))
+        # Taranis CT model: a CT; with only an MRI the MRI is offered and the model switches to TotalSegmentator
+        return ofType(anatomical, (R.TYPE_CT,)) or ofType([R.ROLE_REFERENCE] + anatomical, (R.TYPE_MRI,))
 
     def _candidateRole(self, segmentationNode, segmentID):
         if segmentationNode is None:
@@ -2716,8 +2778,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             slicer.util.errorDisplay(f"Could not set the window: {e}")
 
     def _isMRI(self, volume):
-        case = self.controller.case
-        for role, node in case.roleNodes().items():
+        case = self.controller.case if self.controller.isActive else None
+        for role, node in (case.roleNodes().items() if case is not None else ()):
             if node is volume and case.roleType(role) in (R.TYPE_CT, R.TYPE_MRI):
                 return case.roleType(role) == R.TYPE_MRI
         return R.guessModality(volumeInfo(volume)) == "MR"
@@ -3646,7 +3708,8 @@ class TaranisTest(ScriptedLoadableModuleTest):
         case.setMode(R.MODE_RELATIVE)
         controller.update()
         self.assertIn(controller.status(W.STEP_DATA).state, (W.STATE_DONE, W.STATE_WARNING))
-        self.assertEqual(controller.status(W.STEP_REGISTRATION).state, W.STATE_NOT_APPLICABLE)
+        # SPECT + its CT: nothing to register, optional motion correction
+        self.assertEqual(controller.status(W.STEP_REGISTRATION).state, W.STATE_DONE)
         self.assertEqual(controller.status(W.STEP_SEGMENTATION).state, W.STATE_NOT_STARTED)
 
         # A reference image makes registration necessary

@@ -193,6 +193,26 @@ def planRegistration(roleInfos):
     return primary, jobs
 
 
+def motionCorrectionPairs(roleInfos, primary=None):
+    """[(functional role, anatomical role)] of the SPECT/PET images acquired together with an anatomical image, whose
+    alignment can still be corrected by hand (breathing or patient motion between the PET and the CT of a PET/CT):
+    the functional image with its own CT/MRI, or, without one, with the primary image when both share the DICOM
+    frame of reference."""
+    pairs = []
+    for functionalRole, anatomyRole in ((R.ROLE_DOSIMETRY, R.ROLE_DOSIMETRY_ANATOMY),
+                                        (R.ROLE_METABOLIC, R.ROLE_METABOLIC_ANATOMY)):
+        functional = roleInfos.get(functionalRole)
+        if functional is None:
+            continue
+        anatomy = roleInfos.get(anatomyRole)
+        if anatomy is not None:
+            if anatomy.nodeID != functional.nodeID:
+                pairs.append((functionalRole, anatomyRole))
+        elif primary and primary != functionalRole and _sameFrame(functional, roleInfos.get(primary)):
+            pairs.append((functionalRole, primary))
+    return pairs
+
+
 # -- Segments ---------------------------------------------------------------------------------------------------
 
 SEGMENT_LIVER = "liver"
@@ -435,6 +455,12 @@ def evaluateRegistration(s):
                                                   f"{_roleLabel(s.primaryRole).lower()}. Check the alignment."))
         return StepStatus(STATE_SKIPPED, "Skipped by the user.", issues)
     if not jobs:
+        pairs = motionCorrectionPairs(s.roles, s.primaryRole)
+        if pairs:
+            names = ", ".join(f"{_roleLabel(f).lower()} on {_roleLabel(a).lower()}" for f, a in pairs)
+            return StepStatus(STATE_DONE, "Aligned by acquisition. Breathing or patient motion can be corrected by "
+                                          "hand (optional).",
+                              [Issue(SEVERITY_INFO, f"Optional motion correction: {names} (Correct motion below).")])
         return StepStatus(STATE_NOT_APPLICABLE, "Not needed: all images share the space of the dosimetry image.")
     for job in jobs:
         if job.registered and not job.followerFollows and job.followerRole:

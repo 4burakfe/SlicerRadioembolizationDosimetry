@@ -245,8 +245,23 @@ class RegistrationStepTest(unittest.TestCase):
         status = W.evaluateRegistration(s)
         self.assertEqual(status.state, W.STATE_SKIPPED)
         self.assertEqual(status.count(W.SEVERITY_WARNING), 1)
+        # a hybrid pair (e.g. PET/CT acquired together): nothing to register, motion correction offered
         s = snapshot(roles={R.ROLE_DOSIMETRY: vol("s"), R.ROLE_DOSIMETRY_ANATOMY: vol("c")})
+        status = W.evaluateRegistration(s)
+        self.assertEqual(status.state, W.STATE_DONE)
+        self.assertIn("motion", status.summary)
+        s = snapshot(roles={R.ROLE_DOSIMETRY: vol("s")})
         self.assertEqual(W.evaluateRegistration(s).state, W.STATE_NOT_APPLICABLE)
+
+    def test_motionCorrectionPairs(self):
+        roles = {R.ROLE_DOSIMETRY: vol("s"), R.ROLE_DOSIMETRY_ANATOMY: vol("c")}
+        self.assertEqual(W.motionCorrectionPairs(roles, R.ROLE_DOSIMETRY_ANATOMY),
+                         [(R.ROLE_DOSIMETRY, R.ROLE_DOSIMETRY_ANATOMY)])
+        # PET with its CT assigned as the reference (same frame of reference): corrected on the reference
+        roles = {R.ROLE_DOSIMETRY: vol("s", frameOfReferenceUID="1"), R.ROLE_REFERENCE: vol("r", frameOfReferenceUID="1")}
+        self.assertEqual(W.motionCorrectionPairs(roles, R.ROLE_REFERENCE), [(R.ROLE_DOSIMETRY, R.ROLE_REFERENCE)])
+        roles = {R.ROLE_DOSIMETRY: vol("s", frameOfReferenceUID="1"), R.ROLE_REFERENCE: vol("r", frameOfReferenceUID="2")}
+        self.assertEqual(W.motionCorrectionPairs(roles, R.ROLE_REFERENCE), [])
 
     def test_followerWarning(self):
         s = snapshot(roles={R.ROLE_DOSIMETRY: vol("s"), R.ROLE_DOSIMETRY_ANATOMY: vol("c"),

@@ -349,6 +349,13 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
             spectRow.addWidget(button)
             self.spectWindowButtons.append(button)
         windowLayout.addRow("SPECT/PET:", spectRow)
+        self.segmentOutlinesCheckBox = qt.QCheckBox("Show segment outlines")
+        self.segmentOutlinesCheckBox.checked = True
+        self.segmentOutlinesCheckBox.setToolTip("Show or hide the segment outlines (whole liver, tumours, viable "
+                                                "tumours, lungs" + (", perfused volumes" if "perfused" in
+                                                self.logic.SLICE_OUTLINE_ROLES else "") + ") in the slice views.")
+        self.segmentOutlinesCheckBox.connect("toggled(bool)", self.logic.setSegmentOutlinesVisible)
+        windowLayout.addRow("Segments:", self.segmentOutlinesCheckBox)
         for selector in (self.referenceSelector, self.spectSelector):
             selector.connect("currentNodeChanged(vtkMRMLNode*)", self._updateWindowButtons)
         self._updateWindowButtons()
@@ -1081,8 +1088,9 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
         self._doseChecksum = doseChecksum(slicer.util.arrayFromVolume(inputs["output"]))
         self._resultsDoseNode = inputs["output"]
         self._resultsSegmentationNode = inputs["segmentation"]
+        # labels only for the segments outlined in the slice views (no normal tissue, others)
         self._annotationLabels = [(s["id"], segmentLabelText(s.get("displayName", s["name"]), s["volume"], s["dose"]))
-                                  for s in stats if s["id"]]
+                                  for s in stats if s["id"] and s["role"] in self.logic.SLICE_OUTLINE_ROLES]
 
         # Visualization: failures here must not discard the numeric results above
         with slicer.util.tryWithErrorDisplay("Dose results were calculated, but building the views failed."):

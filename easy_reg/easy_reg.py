@@ -44,6 +44,10 @@ PATH_FUNCTIONAL = "functional"
 REFINE_METHOD = "Rigid (liver mask)"
 METHOD_BY_NAME[REFINE_METHOD] = ("Rigid", True, "Rigid mutual-information refinement inside the dilated liver.")
 NON_RIGID_METHODS = ("Affine", "Deformable")
+BOTTOM_PANEL_HEIGHT = 260          # px, first height of the panel below the views (SPECT/CT, PET/CT path)
+HARDEN_BUTTON_STYLE = ("QPushButton { background-color: #16a34a; color: white; font-weight: bold; }"
+                       "QPushButton:hover { background-color: #15803d; }"
+                       "QPushButton:disabled { background-color: #9ccfae; color: #f0f0f0; }")
 DEFAULT_OUTLINE_PERCENT = 3.0      # SPECT/PET body outline threshold, % of the robust maximum
 DEFAULT_MASK_MARGIN_MM = 20.0      # liver mask dilation for the refinement
 REFINE_WARNING_MM = 20.0           # plausibility check of the refinement (displacement of the liver centre)
@@ -140,10 +144,10 @@ INFO_TEXT = (
     "Registers a SPECT/CT (or PET/CT) to a diagnostic CT or MRI.\n"
     "1. Select the CT of the SPECT/CT (moving image), the SPECT itself and the reference CT/MRI (fixed image). "
     "The SPECT, and optionally a segmentation made on the SPECT/CT, follow the CT.\n"
-    "2. Optional: create an ROI around the liver in each image. Only temporary copies are "
+    "2. In the panel below the views (SPECT/CT, PET/CT): optional ROI around the liver in each image (left). Only temporary copies are "
     "cropped for the registration; your images are never modified.\n"
-    "3. Choose the engine, the method, the quality and (multi-resolution engine) the final resolution, then press "
-    "Register. Deformable (multi-resolution engine) adds iterative B-spline passes after the rigid stage, from a "
+    "3. Choose the engine, the method, the quality and (multi-resolution engine) the final resolution (middle), "
+    "then press Auto register (right). Deformable (multi-resolution engine) adds iterative B-spline passes after the rigid stage, from a "
     "coarse to the chosen control-point grid; use it with an ROI around the liver. The multi-resolution engine "
     "(default) registers coarse to fine, from about 16 mm down to the final "
     "resolution (2 mm recommended for SPECT/CT; 1 mm for CBCT or small ROIs), and keeps the result only if it "
@@ -156,9 +160,10 @@ INFO_TEXT = (
     "kidneys).\n"
     "5. If the alignment is acceptable, press Harden transform, then Next to continue the Taranis workflow "
     "(Registration overview: back to the list of registrations of the case). Otherwise press Undo and change the "
-    "ROIs or method, or fine-tune manually.\n"
-    "By hand (before or after registering): 'Show move / rotate handles' or the Transforms module sliders move the "
-    "moving image; the SPECT and the segmentation follow it.\n"
+    "ROIs or method, or correct by hand.\n"
+    "By hand (before or after registering): 'Register / correct manually' switches the move / rotate handles on, "
+    "'Open the Transforms module' gives sliders; the moving image moves, the SPECT and the segmentation follow "
+    "it.\n"
     "This module is NOT a medical device. Research use only.\n"
     "Developed by: Burak Demir, MD, FEBNM\n"
     "For support and feedback: 4burakfe@gmail.com\n"
@@ -294,6 +299,27 @@ def setForegroundOpacity(opacity):
 
 def isOverlayVolume(node):
     return node.GetAttribute(OVERLAY_ATTRIBUTE) is not None
+
+
+def frameOfReferenceUID(volumeNode):
+    """DICOM Frame of Reference UID of a volume loaded from DICOM ("" when unknown)."""
+    if volumeNode is None:
+        return ""
+    uids = (volumeNode.GetAttribute("DICOM.instanceUIDs") or "").split()
+    if not uids:
+        return ""
+    try:
+        return slicer.dicomDatabase.instanceValue(uids[0], "0020,0052") or ""
+    except Exception:
+        return ""
+
+
+def acquiredTogether(volumeA, volumeB):
+    """True when two different volumes share a DICOM frame of reference (e.g. the PET and the CT of a PET/CT)."""
+    if volumeA is None or volumeB is None or volumeA is volumeB:
+        return False
+    uid = frameOfReferenceUID(volumeA)
+    return bool(uid) and uid == frameOfReferenceUID(volumeB)
 
 
 def nodesUnderTransform(transformNode):
@@ -728,6 +754,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._startTime = None
         self._previousLayout = None
         self.sliceSync = SliceViewSynchronizer()
+        self._motionHandlesPairs = set()   # (SPECT/PET, reference) IDs whose handles were switched on automatically
 
     # ---- UI construction ----
 
@@ -818,11 +845,8 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.positionStatusLabel.setWordWrap(True)
         imagesLayout.addRow(self.positionStatusLabel)
 
-        # ---- 2. Registration region ----
-        regionBox = ctk.ctkCollapsibleButton()
-        regionBox.text = "2. Registration region (optional)"
-        regionBox.collapsed = True
-        self.layout.addWidget(regionBox)
+        # ---- SPECT/CT, PET/CT path: panel below the views (region | settings | register) ----
+        regionBox = qt.QGroupBox("Registration region (optional)")
         regionLayout = qt.QFormLayout(regionBox)
         regionInfo = qt.QLabel(
             "Restrict the registration to the liver region. Create a new ROI in each selector: it is centred on "
@@ -846,10 +870,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.showReferenceButton.setToolTip("Show the reference image and its ROI in the slice views.")
         regionLayout.addRow("ROI on reference: ", self._row(self.referenceRoiSelector, self.showReferenceButton))
 
-        # ---- 3. Registration ----
-        registerBox = ctk.ctkCollapsibleButton()
-        registerBox.text = "3. Registration"
-        self.layout.addWidget(registerBox)
+        registerBox = qt.QGroupBox("Automatic registration settings")
         self.registerBox = registerBox
         registerLayout = qt.QFormLayout(registerBox)
 
@@ -932,48 +953,57 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             "Affine results are never hardened automatically.")
         registerLayout.addRow("", self.hardenRigidCheckBox)
 
-        hybridManualBox = qt.QGroupBox("By hand (optional, before or after registering)")
-        hybridManualLayout = qt.QHBoxLayout(hybridManualBox)
-        self.hybridHandlesButton = qt.QPushButton("Show move / rotate handles")
-        self.hybridHandlesButton.checkable = True
-        self.hybridHandlesButton.setToolTip("Interaction handles on the CT of the SPECT/CT in the slice and 3D views; "
-                                            "the SPECT and the segmentation follow it.")
-        self.hybridTransformsModuleButton = qt.QPushButton("Transforms module")
-        self.hybridTransformsModuleButton.setToolTip("Translation and rotation sliders for fine adjustment.")
-        hybridManualLayout.addWidget(self.hybridHandlesButton)
-        hybridManualLayout.addWidget(self.hybridTransformsModuleButton)
-        registerLayout.addRow(hybridManualBox)
-
+        actionBox = qt.QGroupBox("Register")
+        actionLayout = qt.QVBoxLayout(actionBox)
         buttonRow = qt.QHBoxLayout()
-        self.registerButton = qt.QPushButton("Register")
-        self.registerButton.setToolTip("Register the CT of the SPECT/CT to the reference image.")
+        self.registerButton = qt.QPushButton("Auto register")
+        self.registerButton.setToolTip("Register the CT of the SPECT/CT (PET/CT) to the reference image with the "
+                                       "settings in the middle column; the SPECT/PET follows its CT.")
+        self.registerButton.setMinimumHeight(38)
+        font = self.registerButton.font
+        font.setBold(True)
+        self.registerButton.setFont(font)
         self.cancelButton = qt.QPushButton("Cancel")
         self.cancelButton.enabled = False
         buttonRow.addWidget(self.registerButton, 3)
         buttonRow.addWidget(self.cancelButton, 1)
-        registerLayout.addRow(buttonRow)
-
+        actionLayout.addLayout(buttonRow)
         self.progressBar = qt.QProgressBar()
         self.progressBar.setRange(0, 0)  # busy indicator: BRAINSFit does not report reliable progress
         self.progressBar.visible = False
-        registerLayout.addRow(self.progressBar)
+        actionLayout.addWidget(self.progressBar)
+        self.hybridHandlesButton = qt.QPushButton("Register / correct manually")
+        self.hybridHandlesButton.checkable = True
+        self.hybridHandlesButton.setMinimumHeight(30)
+        self.hybridHandlesButton.setToolTip(
+            "Switches the move / rotate handles on, on the CT of the SPECT/CT (PET/CT) in the slice and 3D views; the "
+            "SPECT/PET and the segmentation follow it. Before or after Auto register. Press again to hide them.")
+        self.hybridTransformsModuleButton = qt.QPushButton("Open the Transforms module")
+        self.hybridTransformsModuleButton.setToolTip("Translation and rotation sliders for fine adjustment of the "
+                                                     "current transform.")
+        actionLayout.addWidget(self.hybridHandlesButton)
+        actionLayout.addWidget(self.hybridTransformsModuleButton)
         self.statusLabel = qt.QLabel("")
         self.statusLabel.setWordWrap(True)
-        registerLayout.addRow(self.statusLabel)
+        actionLayout.addWidget(self.statusLabel)
+        actionLayout.addStretch(1)
 
-        # ---- 3. Functional-only registration ----
-        self.functionalBox = ctk.ctkCollapsibleButton()
-        self.functionalBox.text = "3. Functional-only registration"
-        self.layout.addWidget(self.functionalBox)
-        functionalLayout = qt.QVBoxLayout(self.functionalBox)
+        self.bottomPanel = None       # SPECT/CT, PET/CT path
+        self.functionalPanel = None   # SPECT/PET only path
+        self.registrationBox = self._makeRegistrationPanel(
+            "EasyRegRegistration", "2. Registration", [regionBox, registerBox, actionBox], "bottomPanel")
+
+        # ---- SPECT/PET only path: panel below the views (initial alignment | refinement settings | register) ----
+        alignmentBox = qt.QGroupBox("Initial alignment")
+        functionalLayout = qt.QVBoxLayout(alignmentBox)
         functionalInfo = qt.QLabel(
-            "A SPECT/PET without its own CT is registered in two stages. A: bring it roughly into place (body "
-            "outline, landmarks or by hand). B (optional): refine rigidly inside the liver. Always check the result "
-            "visually; the step is marked as functional-only in the workflow and the report.")
+            "A SPECT/PET without its own CT: bring it roughly into place (body outline, landmarks or by hand, right), "
+            "then optionally refine it inside the liver. Always check the result visually; the step is marked as "
+            "functional-only in the workflow and the report.")
         functionalInfo.setWordWrap(True)
         functionalLayout.addWidget(functionalInfo)
 
-        outlineBox = qt.QGroupBox("A1. Body outline")
+        outlineBox = qt.QGroupBox("Body outline")
         outlineLayout = qt.QFormLayout(outlineBox)
         self.outlinePercentSpinBox = qt.QDoubleSpinBox()
         self.outlinePercentSpinBox.setRange(0.2, 30.0)
@@ -992,7 +1022,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         outlineLayout.addRow(self.outlineButton)
         functionalLayout.addWidget(outlineBox)
 
-        landmarkBox = qt.QGroupBox("A2. Landmarks (at least 3 pairs, in the same order)")
+        landmarkBox = qt.QGroupBox("Landmarks (at least 3 pairs, in the same order)")
         landmarkLayout = qt.QFormLayout(landmarkBox)
         landmarkInfo = qt.QLabel(
             "Place the same points on both images in the same order, e.g. liver dome, porta hepatis, focal uptake "
@@ -1017,18 +1047,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         landmarkLayout.addRow(self.landmarkResultLabel)
         functionalLayout.addWidget(landmarkBox)
 
-        manualBox = qt.QGroupBox("A3. By hand")
-        manualLayout = qt.QHBoxLayout(manualBox)
-        self.handlesButton = qt.QPushButton("Show move / rotate handles")
-        self.handlesButton.checkable = True
-        self.handlesButton.setToolTip("Interaction handles on the SPECT/PET in the slice and 3D views.")
-        self.transformsModuleButton = qt.QPushButton("Transforms module")
-        self.transformsModuleButton.setToolTip("Translation and rotation sliders for fine adjustment.")
-        manualLayout.addWidget(self.handlesButton)
-        manualLayout.addWidget(self.transformsModuleButton)
-        functionalLayout.addWidget(manualBox)
-
-        refineBox = qt.QGroupBox("B. Automatic refinement inside the liver (optional)")
+        refineBox = qt.QGroupBox("Automatic refinement settings (inside the liver)")
         refineLayout = qt.QFormLayout(refineBox)
         self.maskMarginSpinBox = qt.QDoubleSpinBox()
         self.maskMarginSpinBox.setRange(0.0, 60.0)
@@ -1046,24 +1065,46 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.refineFinalSpacingComboBox = self._makeFinalSpacingComboBox()
         self.refineFinalSpacingLabel = qt.QLabel("Final resolution: ")
         refineLayout.addRow(self.refineFinalSpacingLabel, self.refineFinalSpacingComboBox)
+
+        functionalActionBox = qt.QGroupBox("Register")
+        functionalActionLayout = qt.QVBoxLayout(functionalActionBox)
         refineButtons = qt.QHBoxLayout()
-        self.refineButton = qt.QPushButton("Refine rigidly inside the liver")
+        self.refineButton = qt.QPushButton("Auto refine inside the liver")
         self.refineButton.setToolTip(
             "Rigid mutual-information registration of the SPECT/PET to the reference, restricted to the dilated "
-            "liver, starting from the current alignment. Do an initial alignment (A) first.")
+            "liver, starting from the current alignment (settings in the middle column). Do an initial alignment "
+            "(left, or by hand) first.")
+        self.refineButton.setMinimumHeight(38)
+        font = self.refineButton.font
+        font.setBold(True)
+        self.refineButton.setFont(font)
         self.refineCancelButton = qt.QPushButton("Cancel")
         self.refineCancelButton.enabled = False
         refineButtons.addWidget(self.refineButton, 3)
         refineButtons.addWidget(self.refineCancelButton, 1)
-        refineLayout.addRow(refineButtons)
-        functionalLayout.addWidget(refineBox)
+        functionalActionLayout.addLayout(refineButtons)
+        self.handlesButton = qt.QPushButton("Register / correct manually")
+        self.handlesButton.checkable = True
+        self.handlesButton.setMinimumHeight(30)
+        self.handlesButton.setToolTip("Switches the move / rotate handles on, on the SPECT/PET in the slice and 3D "
+                                      "views (also to correct breathing or patient motion of a PET/CT or SPECT/CT). "
+                                      "Press again to hide them.")
+        self.transformsModuleButton = qt.QPushButton("Open the Transforms module")
+        self.transformsModuleButton.setToolTip("Translation and rotation sliders for fine adjustment of the current "
+                                               "transform.")
+        functionalActionLayout.addWidget(self.handlesButton)
+        functionalActionLayout.addWidget(self.transformsModuleButton)
         self.functionalStatusLabel = qt.QLabel("")
         self.functionalStatusLabel.setWordWrap(True)
-        functionalLayout.addWidget(self.functionalStatusLabel)
+        functionalActionLayout.addWidget(self.functionalStatusLabel)
+        functionalActionLayout.addStretch(1)
+        self.functionalBox = self._makeRegistrationPanel(
+            "EasyRegFunctional", "2. Functional-only registration", [alignmentBox, refineBox, functionalActionBox],
+            "functionalPanel")
 
-        # ---- 4. Check and finish ----
+        # ---- Check and finish ----
         checkBox = ctk.ctkCollapsibleButton()
-        checkBox.text = "4. Check and finish"
+        checkBox.text = "Check and finish"
         self.layout.addWidget(checkBox)
         checkLayout = qt.QFormLayout(checkBox)
 
@@ -1088,14 +1129,12 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         actionGrid = qt.QGridLayout()
         self.hardenButton = qt.QPushButton("Harden transform")
         self.hardenButton.setToolTip("Apply the transform permanently to the images.")
+        self.hardenButton.setMinimumHeight(30)
+        self.hardenButton.setStyleSheet(HARDEN_BUTTON_STYLE)
         self.undoButton = qt.QPushButton("Undo registration")
         self.undoButton.setToolTip("Return the images to their position before the last registration.")
-        self.fineTuneButton = qt.QPushButton("Fine-tune manually")
-        self.fineTuneButton.setToolTip("Open the transform in the Transforms module for manual adjustment "
-                                       "(linear transforms that are not hardened).")
         actionGrid.addWidget(self.hardenButton, 0, 0)
         actionGrid.addWidget(self.undoButton, 0, 1)
-        actionGrid.addWidget(self.fineTuneButton, 1, 0, 1, 2)
         checkLayout.addRow(actionGrid)
         # Taranis workflow navigation (replaces the former "Open dosimetry" buttons)
         navigationRow = qt.QHBoxLayout()
@@ -1145,6 +1184,11 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.registerButton.connect("clicked()", self.onRegisterButton)
         self.pathGroup.connect("buttonClicked(QAbstractButton*)", self.onPathChanged)
         self.spectSelector.connect("currentNodeChanged(vtkMRMLNode*)", self._syncMovingLandmarksParent)
+        for selector in (self.spectSelector, self.referenceSelector):
+            selector.connect("currentNodeChanged(vtkMRMLNode*)",
+                             lambda *args: qt.QTimer.singleShot(0, self._offerMotionCorrection))
+        self.pathGroup.connect("buttonClicked(QAbstractButton*)",
+                               lambda *args: qt.QTimer.singleShot(0, self._offerMotionCorrection))
         self.liverSegmentationSelector.connect("currentNodeChanged(vtkMRMLNode*)", self._refreshLiverSegments)
         self.liverSegmentComboBox.connect("currentIndexChanged(int)", self.updateParameterNodeFromGUI)
         self.outlinePercentSpinBox.connect("valueChanged(double)", self.updateParameterNodeFromGUI)
@@ -1164,7 +1208,6 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.opacitySlider.connect("valueChanged(double)", setForegroundOpacity)
         self.hardenButton.connect("clicked()", self.onHardenButton)
         self.undoButton.connect("clicked()", self.onUndoButton)
-        self.fineTuneButton.connect("clicked()", self.onFineTuneButton)
 
         self._elapsedTimer = qt.QTimer()
         self._elapsedTimer.setInterval(1000)
@@ -1292,6 +1335,11 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # ---- Module lifecycle and parameter node ----
 
     def cleanup(self):
+        for attribute in ("bottomPanel", "functionalPanel"):
+            panel = getattr(self, attribute, None)
+            if panel is not None:
+                panel.remove()
+                setattr(self, attribute, None)
         self.logic.cancel()
         self._hideHandles()
         self.sliceSync.clear()
@@ -1300,6 +1348,85 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def exit(self):
         # the move / rotate handles belong to EasyReg: do not leave them in the views of other modules
         self._hideHandles()
+        for panel in (getattr(self, "bottomPanel", None), getattr(self, "functionalPanel", None)):
+            if panel is not None:
+                panel.setVisible(False)
+        # leaving EasyReg some other way than Next / Transforms module (toolbar, module list, Taranis hub):
+        # warn about a registration that is not hardened yet (after the switch: a module change cannot be stopped)
+        leavingOnPurpose, self._leavingOnPurpose = getattr(self, "_leavingOnPurpose", False), False
+        if not leavingOnPurpose and self._pendingRegistrationTransform() is not None:
+            qt.QTimer.singleShot(0, self._warnNotHardened)
+
+    def _pendingRegistrationTransform(self):
+        """The live EasyReg transform the selected images still follow (not hardened, not the identity), or None."""
+        for volume in (self.spectCTSelector.currentNode(), self.spectSelector.currentNode()):
+            if not hasPendingRegistration(volume):
+                continue
+            transform = volume.GetParentTransformNode()
+            if transform.IsLinear() and np.allclose(self.logic.transformMatrix(transform), np.eye(4), atol=1e-6):
+                continue   # handles switched on but nothing moved
+            return transform
+        return None
+
+    def _warnNotHardened(self):
+        if self.parent.isEntered or slicer.mrmlScene.IsClosing() or self._pendingRegistrationTransform() is None:
+            return
+        box = qt.QMessageBox(slicer.util.mainWindow())
+        box.setWindowTitle("Registration not hardened")
+        box.setIcon(qt.QMessageBox.Warning)
+        box.setText("You left EasyReg, but the registration is not hardened yet: the images still follow a live "
+                    "transform.")
+        box.setInformativeText("Harden it now, go back to EasyReg to check it, or continue as it is.")
+        hardenButton = box.addButton("Harden now", qt.QMessageBox.AcceptRole)
+        backButton = box.addButton("Back to EasyReg", qt.QMessageBox.RejectRole)
+        box.addButton("Continue without hardening", qt.QMessageBox.DestructiveRole)
+        box.setDefaultButton(backButton)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is hardenButton:
+            self.onHardenButton()
+        elif clicked is backButton:
+            slicer.util.selectModule(self.moduleName)
+
+    def _makeRegistrationPanel(self, objectName, title, boxes, attribute):
+        """Three columns in a panel below the views (as in the other Taranis modules), stored in `attribute`.
+        Without Taranis (EasyReg on its own) the columns go into a collapsible box of the module panel, returned
+        (None with the panel)."""
+        columns = []
+        for box in boxes:
+            column = qt.QWidget()
+            columnLayout = qt.QVBoxLayout(column)
+            columnLayout.setContentsMargins(0, 0, 0, 0)
+            columnLayout.addWidget(box)
+            columnLayout.addStretch(1)
+            columns.append(column)
+        try:
+            from TaranisLib.widgets import BottomPanel
+            setattr(self, attribute, BottomPanel(objectName, columns, height=BOTTOM_PANEL_HEIGHT,
+                                                 stretches=[1, 1, 1]))
+            return None
+        except ImportError:
+            fallbackBox = ctk.ctkCollapsibleButton()
+            fallbackBox.text = title
+            fallbackLayout = qt.QVBoxLayout(fallbackBox)
+            for column in columns:
+                fallbackLayout.addWidget(column)
+            self.layout.addWidget(fallbackBox)
+            return fallbackBox
+
+    def _showBottomPanel(self):
+        """The panel of the current path below the views (SPECT/CT, PET/CT: region | settings | register;
+        SPECT/PET only: initial alignment | refinement settings | register), while EasyReg is open."""
+        functional = self.isFunctional()
+        entered = self.parent.isEntered
+        for panel, show in ((getattr(self, "bottomPanel", None), not functional),
+                            (getattr(self, "functionalPanel", None), functional)):
+            if panel is not None:
+                panel.setVisible(show and entered)
+        for box, show in ((getattr(self, "registrationBox", None), not functional),
+                          (getattr(self, "functionalBox", None), functional)):
+            if box is not None:
+                box.visible = show
 
     def enter(self):
         allowNarrowPanel(self.parent)   # long names must not widen the panel
@@ -1309,6 +1436,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         except ImportError:
             pass
         self.initializeParameterNode()
+        self._showBottomPanel()
         # show the images in EasyReg's own layout right away (after the inputs are restored or filled in)
         qt.QTimer.singleShot(0, self._showLayoutOnEnter)
 
@@ -1467,12 +1595,57 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     return
                 with slicer.util.WaitCursor():
                     self.logic.hardenRegistration(parent)
-        self.functionalBox.collapsed = False
-        self.handlesButton.checked = True   # onHandlesToggled: creates the correction transform, shows the handles
+        if self.functionalBox is not None:
+            self.functionalBox.collapsed = False
+        self._motionHandlesPairs.add((movingVolume.GetID(), referenceVolume.GetID()))
+        self._switchHandlesOn(f"Correcting '{movingVolume.GetName()}' on '{referenceVolume.GetName()}': drag the "
+                              "handles in the views (or use the Transforms module), then Harden transform (Check and finish).")
+
+    def _switchHandlesOn(self, text):
+        """Switch the move / rotate handles on (functional-only path). A button left checked is switched off first,
+        so the toggle creates the transform and shows the handles again; after EasyReg's own layout is shown (it
+        is shown with a delay when the module is entered) the handles are shown again."""
         if self.handlesButton.checked:
-            self.functionalStatusLabel.text = (
-                f"Correcting '{movingVolume.GetName()}' on '{referenceVolume.GetName()}': drag the handles in the "
-                "views (or use the Transforms module), then Harden transform in step 4.")
+            self.handlesButton.checked = False
+        self.handlesButton.checked = True   # onHandlesToggled: creates the correction transform, shows the handles
+        if not self.handlesButton.checked:
+            return False
+        self.functionalStatusLabel.text = text
+        qt.QTimer.singleShot(300, self._reshowHandles)
+        return True
+
+    def _reshowHandles(self):
+        if not self.handlesButton.checked:
+            return
+        transform = self.currentTransform()
+        display = transform.GetDisplayNode() if transform is not None else None
+        if display is None:
+            return
+        if not display.GetEditorVisibility():
+            display.SetEditorVisibility(True)
+        if hasattr(display, "SetEditorSliceIntersectionVisibility") and not display.GetEditorSliceIntersectionVisibility():
+            display.SetEditorSliceIntersectionVisibility(True)
+
+    def _offerMotionCorrection(self):
+        """A SPECT/PET and a reference acquired together (same DICOM frame of reference, e.g. the PET and the CT of
+        a PET/CT) need no registration, but breathing or patient motion can be corrected by hand: on the
+        functional-only path the move / rotate handles are switched on automatically (once per pair)."""
+        if not self.parent.isEntered or self._updatingGUI or self.logic is None or self.logic.isBusy():
+            return
+        if not self.isFunctional() or self.handlesButton.checked:
+            return
+        spect, reference = self.spectSelector.currentNode(), self.referenceSelector.currentNode()
+        if not acquiredTogether(spect, reference):
+            return
+        key = (spect.GetID(), reference.GetID())
+        if key in self._motionHandlesPairs:
+            return
+        self._motionHandlesPairs.add(key)
+        if self.functionalBox is not None:
+            self.functionalBox.collapsed = False
+        self._switchHandlesOn(f"'{spect.GetName()}' and '{reference.GetName()}' were acquired together (same DICOM "
+                              "frame of reference): no registration is needed. The move / rotate handles are on to "
+                              "correct breathing or patient motion; Harden transform in Check and finish (or Reset position).")
 
     def onPathChanged(self, *args):
         # store the path first: _applyPath may create the landmark nodes, which refreshes the GUI from the
@@ -1491,8 +1664,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             widget.visible = functional
         self.spectLabel.text = "SPECT / PET (moving): " if functional else "SPECT / PET (follows): "
         self.spectRoiLabel.text = "ROI on SPECT/PET: " if functional else "ROI on SPECT/CT: "
-        self.registerBox.visible = not functional
-        self.functionalBox.visible = functional
+        self._showBottomPanel()
         if functional:
             self._ensureLandmarkNodes()
 
@@ -1932,7 +2104,6 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         undoable = observed or bool(transform and transform.GetAttribute(HARDENED_NODES_ATTRIBUTE))
         self.hardenButton.enabled = not busy and observed
         self.undoButton.enabled = not busy and undoable
-        self.fineTuneButton.enabled = not busy and observed and transform.IsLinear()
         self.fusionLayoutButton.enabled = not busy and spectCT is not None and reference is not None
         taranis = hasattr(slicer.modules, TARANIS_MODULE.lower())
         for button in self.workflowButtons.values():
@@ -2113,7 +2284,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         else:
             action = ("If the alignment is acceptable, press 'Harden transform', then 'Next' to continue.\n"
                       "If it is not acceptable, press 'Undo registration' and change the ROIs or the method, "
-                      "or use 'Fine-tune manually'.")
+                      "or use 'Register / correct manually'.")
         slicer.util.infoDisplay(
             "Registration completed. Please evaluate it before continuing.\n\n"
             "Views (axial top row, coronal bottom row; scrolling and zoom are synchronised within each row):\n"
@@ -2222,6 +2393,10 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             except ValueError:
                 pass
         opacity = self.opacitySlider.value
+        # The SPECT/PET-only views follow the other views too once the SPECT/PET lies on the reference: acquired
+        # together (PET/CT, SPECT/CT motion correction) or already moved by an alignment. Before that (a SPECT
+        # without its own CT, far from the reference) they are fitted to the SPECT/PET on their own.
+        syncSpect = acquiredTogether(spect, reference) or spect.GetParentTransformNode() is not None
         groups, fitViews, viewIDs = [], [], {0: [], 1: [], 2: []}
         for orientation, _ in FUSION_ORIENTATIONS:
             group = []
@@ -2236,7 +2411,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 compositeNode.SetLinkedControl(False)
                 sliceNode = sliceWidget.mrmlSliceNode()
                 viewIDs[index].append(sliceNode.GetID())
-                if backgroundKey == "spect":
+                if backgroundKey == "spect" and not syncSpect:
                     sliceWidget.sliceController().fitSliceToBackground()
                     fitViews.append((sliceNode, None))
                 else:
@@ -2306,6 +2481,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         transform = self.currentTransform()
         if transform is None:
             return
+        self._leavingOnPurpose = True   # no "not hardened" warning: the transform is edited there
         slicer.util.selectModule("Transforms")
         try:
             slicer.modules.transforms.widgetRepresentation().setEditedNode(transform)
@@ -2324,6 +2500,7 @@ class easy_regWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                         "The registration is not hardened yet (the images still follow a live transform).\n\n"
                         "Continue anyway?", windowTitle="Registration not hardened"):
                 return
+            self._leavingOnPurpose = True   # already asked
         slicer.util.selectModule(TARANIS_MODULE)
         try:
             widget = slicer.util.getModuleWidget(TARANIS_MODULE)
