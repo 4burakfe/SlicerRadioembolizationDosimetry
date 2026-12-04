@@ -17,8 +17,22 @@ Sample images to test the modules can be found in here: https://github.com/4bura
 
 > ⚠️ **This software is not a certified medical device. It is intended for research purposes only.**
 
-## 📦 Modules Included
+## 🆕 What's new (November – December 2026)
 
+- **Voxel S / dose point kernel dosimetry** (experimental) next to local deposition, and **Ho-166** support (radionuclide selector sets the conversion factor, half-life and kernel). See *Dose calculation method* below.
+- **Segment activity and mass with per-voxel density**: a segment that overlaps the lungs no longer counts lung activity with the liver density; segment mean doses are mass-weighted.
+- **DICOM export**: scene, segments (DICOM SEG) and dose map (RT Dose) from the workflow toolbar; the **report** (one secondary capture per page) and **screenshots** of the views also go to DICOM.
+- **Reports**: banner on top of the RTF and PDF reports, single-line title, left-aligned parameter table.
+- **Segmentation step**: *Display* settings (segment fill, outline thickness, whole liver as outline only); fill is raised automatically while *Fill between slices* / *Grow from seeds* is active; the segment editor works in the fused views and grows with the selected effect.
+- **Dosimetry views**: outlines only (no fill) of the whole liver, tumours, viable tumours, lungs and perfused volumes, with a *Show segment outlines* switch.
+- **AI segmentation**: Taranis CT models are labelled for **non-contrast CT** (contrast CT and MRI → TotalSegmentator, chosen automatically for MRI); TotalSegmentator quality (*Full*, *Fast*, *Fastest*) works with the current TotalSegmentator extension.
+- **Registration**: EasyReg settings in a compact panel below the views; a PET/SPECT acquired with its own CT gets an optional **motion correction**.
+- **New module: Radionuclide Decay Calc** (decay between dates and time zones, volume to draw from a vial).
+- Visual overhaul of the hub and toolbar, CBCT planning fixes (planned tip position), Taranis modules grouped in the module finder.
+
+---
+
+## 📦 Modules Included
 The `Taranis` hub is in the `Nuclear Medicine` category; the other modules are in its `Taranis - Submodules` subfolder (`Nuclear Medicine › Taranis - Submodules` in the module menu and module finder).
 
 - `Taranis`: the hub. Welcomes you, manages the case (name and ID) and guides the whole workflow; adds the **workflow toolbar**
@@ -27,6 +41,7 @@ The `Taranis` hub is in the `Nuclear Medicine` category; the other modules are i
 - `Taranis - Absolute Dosimetry`: Post-treatment dosimetry from quantitative PET/SPECT (e.g. Y-90 PET)
 - `EasyReg`: Registration of SPECT/CT to diagnostic CT/MRI
 - `Taranis - CBCT Planning`: CBCT territory planning – arterial tree, planned catheter tips and their predicted territories (perfused volumes), feeder finder, perfused volume from CBCT enhancement
+- `Radionuclide Decay Calc` (`Nuclear Medicine`): decays a calibrated activity to another date and time (each with its own time zone) and finds the volume to draw from a vial for a wanted activity
 - `Taranis - Segmentation` and `Taranis - Data Roles`: shortcuts to the hub's Segmentation and Data and roles steps. They open the Taranis hub on that step for the open case, so the case, the step status and the page are the hub's and the workflow is unchanged (without a case they open the case overview)
 
 > ℹ️ The combined `Taranis - Dosimetry` module has been split into `Taranis - Patient Relative Dosimetry` and `Taranis - Absolute Dosimetry`, so that the patient-relative module can support complex treatment plans with multiple perfused volumes. Both modules share the same results layout, segment categories, tables and report.
@@ -47,6 +62,7 @@ The `Taranis` hub is in the `Nuclear Medicine` category; the other modules are i
   - *Scene*: the whole scene – every image, segments, markups, transforms, case settings and results – as 3D Slicer's *Slicer Data Bundle* (a secondary capture with a screenshot, the scene zipped in a private tag). Loading it from the DICOM browser opens the scene, also where none of the images exist. Only Slicer reads it, and some PACS, routers and anonymisers drop private tags: check once that yours keeps it.
   - *Segments*: a DICOM Segmentation (SEG) referencing the anatomical image of the case (empty segments skipped).
   - *Dose map*: RT Dose in Gy on the frame of reference of the dosimetry image (DICOM viewers and planning systems overlay it; Slicer loads it as a dose volume with SlicerRT).
+- **Report** and **Screenshot** buttons: the dosimetry report of the last calculation as PDF, or as DICOM (the report pages as secondary capture images, one instance per page); a screenshot of the views to the clipboard or as a secondary capture (all screenshots of a study in one series). DICOM objects go straight into Slicer's DICOM database, filed under the patient and study of the case's images; the series name is asked first (e.g. *Taranis Report - 30.11.26 23.04*).
 - **Close** hides it for this session. While it is not shown at startup (the default), it appears only when Taranis is opened or a case is started or resumed, and disappears when the case (scene) is closed.
 - Gating is soft: every step can be opened and skipped. Errors are only raised when a calculation would be impossible or wrong.
 
@@ -58,9 +74,11 @@ The `Taranis` hub is in the `Nuclear Medicine` category; the other modules are i
    - **Structures**: whole liver, perfused volume(s), tumours, viable tumours (default role of the FDG-PET tumour model; may overlap tumours), normal tissue and lungs with their volumes; "+ Empty" adds a segment with that role.
    - **Segments and roles**: role and volume of every segment; roles are stored with the segmentation and fill the dosimetry modules' segment categories.
    - **AI segmentation**: every result arrives as a yellow candidate "… (AI - evaluate)"; review it in the editor, then *Accept* (it gets its role and colour; an existing liver/lung segment can be replaced) or *Discard*.
-     - Taranis models: whole liver (CT) and lungs (CT) run inside an **ROI** around the organ (button *ROI*, then adjust it); FDG-PET tumours run inside the whole liver (the PET is converted to SUV from its DICOM header).
+     - Taranis models: whole liver and lungs, trained on **non-contrast CT** (e.g. the CT of a SPECT/CT or PET/CT; for a contrast-enhanced CT or an MRI use TotalSegmentator, which is selected automatically for an MRI input), run inside an **ROI** around the organ (button *ROI*, then adjust it); FDG-PET tumours run inside the whole liver (the PET is converted to SUV from its DICOM header).
      - TotalSegmentator (extension): whole liver on CT or **MRI**, lungs, and **liver tumours on CT or MRI** (tasks *liver_lesions* / *liver_lesions_mr*, which need a TotalSegmentator licence, free for non-commercial use).
+     - TotalSegmentator **Quality**: *Full* (1.5 mm), *Fast* (3 mm) or *Fastest*; shown only when TotalSegmentator is selected.
      - Missing Taranis models can be downloaded with the *Download* button (release *Trained_Models* of SlicerAether, SHA256-checked) or taken from the AI models folder.
+   - **Display** (bottom panel): **segment fill** (0–1; 0 shows outlines only), **outline** thickness (1–10 px, also used by the fusion views) and **whole liver: outline only** (on by default); remembered between sessions. While *Fill between slices* or *Grow from seeds* is active the fill is raised temporarily (at least 0.5, the selected segment fully filled) so the preview stays visible, and restored afterwards. Display only: the segments themselves are not changed.
    - **Tools**: normal liver = liver − tumours; perfused normal = perfused − tumours (one segment per perfused volume, used for the tumour-to-normal ratio of the dose checks); perfused volume from the uptake of the dosimetry image (voxels of the liver above a percentage of the robust maximum, default 5 % – an empirical starting point, review every result; created as a candidate); **geometry check** (overlaps, parts outside the liver, tumours not or only partly (> 10 %) inside the perfused volumes, tumour burden > 50 % of the liver, normal tissue that no longer matches liver − tumours, short lungs) – its findings appear on the toolbar until the segments change, and it runs automatically on *Next*, with a pop-up listing every error and warning of the step (continuing is always possible). Clipping to the liver and splitting into lesions are done with the Segment Editor (Logical operators, Islands). Segments may overlap: the embedded editor always uses *Allow overlap*. Every segment is kept on its own labelmap layer (a new segment never carves the whole liver), numbered in the segmentation's common voxel index space (segments written by the tools on smaller grids are re-numbered without resampling, so the Segment Editor's Logical operators such as Intersect work on them at the first click). Slicer's *Fill between slices* interpolates all visible segments together and cannot handle overlapping ones, so while it is the active effect only the selected segment is shown; the others come back when you leave the effect. The 3D view re-centres when a new segment appears.
 4. **Planning** (only with a CBCT; otherwise *Not needed*): opens **Taranis - CBCT Planning** (below) with the CBCT and the case segmentation filled in. The predicted territories arrive as yellow perfused-volume candidates: accept them in the Segmentation step and they are used as ordinary perfused volumes by patient-relative dosimetry. The step becomes *Outdated* when the tree, the tips, the whole liver / tumours or the CBCT position change.
 5. **Lung shunt fraction**: the segmentation layout stays on to check the segments.
@@ -236,7 +254,7 @@ After calculation the view layout switches to 3 columns × 2 rows:
 - **3D segment models** (top left): whole liver (opacity 0.03), perfused volumes (0.05) and tumors (0.10) only; normal tissue and other segments are shown in the slice views only.
 - The two 3D views are synchronized: rotating, zooming or panning one moves the other.
 - The three axial views are linked (scrolling, zooming and panning move all three) and are centred on the reference volume with a 300 mm field of view.
-- Segment outlines (faint fill) are shown in all three axial views.
+- **Segment outlines** (no fill) in all three axial views, only for the whole liver, tumours, viable tumours, lungs and (patient-relative) perfused volumes; normal tissue and other segments are not outlined. *Show segment outlines* (Display windowing) hides or shows them. They use their own display node, so the segmentation's display in the Segmentation step is unchanged.
 - **Segment labels**: segment names are shown at the left and right edges of the slice views with leader lines pointing to each segment on the current slice. They follow scrolling, zooming and panning, never overlap, and stay clear of the isodose legend.
 - Hovering in the middle axial view shows the dose value (Gy) in the Data Probe.
 
@@ -253,13 +271,14 @@ Only levels reached in the dose map are drawn and listed in the legend. Changing
 
 #### Result tables
 - **Segment doses**: segment, category, mean dose (Gy), volume (mL), mass (g) and activity (MBq), ordered by category: whole liver, perfused volumes, tumors (combined), tumors, normal tissue, others, uncategorized (plus the estimated lung dose in the patient-relative module)
+  - Mass, activity and mean dose use the **density of every voxel** (in the absolute module the lung voxels outside the whole liver have the lung density): mass = Σ ρ·V, activity = Σ dose·ρ·V / conversion factor, mean dose = energy / mass. A segment that overlaps the lungs (e.g. a whole field-of-view segment) is therefore no longer overcounted.
 - **All tumors (combined)**: calculated on the union of all tumor segments (overlaps counted once) whenever at least one tumor is categorized; also included in the D/V tables, DVH and custom metrics
 - **D values**: D50, D60, D70, D80, D90, D95, D99 (Gy) — minimum dose received by the hottest x % of the segment volume
 - **V values**: V30, V40, V50, V60, V70, V80 (%) — percentage of the segment volume receiving at least x Gy
 - **Custom DVH metrics**: tick segments, choose a D (x %) or V (x Gy) metric and click **Compute**; V results are given in % and mL
 
 #### Report
-Click **Save Report as RTF** or **Save Report as PDF** to export the **last calculation** (not the current, possibly changed, UI values). The report starts with the **patient name and ID** (DICOM header of the dosimetry image, otherwise the Taranis case), the Taranis case and the **imaging dates** of the dosimetry and reference images when available. It has the same tables as the module: parameters, segment doses (segment, category, dose, volume, mass, activity), D values, V values and custom DVH metrics, followed by the QC notes. The PDF is written with Qt (part of Slicer, no extra library); the button only appears when the Slicer build supports it. The Taranis Report step offers both formats too. **Export Table (TSV)** saves the segment doses of the last calculation (segment, category, dose, volume, mass, activity) with their D and V values side by side, one line per segment, as a tab-separated file for spreadsheets or statistics (UTF-8, decimal point).
+Click **Save Report as RTF** or **Save Report as PDF** to export the **last calculation** (not the current, possibly changed, UI values). A Taranis banner (`Taranis/Resources/Images/report_banner.png`) spans the top of both formats, above a single-line title (*Absolute Quantification Dosimetry Report* or *Patient Relative Quantification Dosimetry Report*). The report starts with the **patient name and ID** (DICOM header of the dosimetry image, otherwise the Taranis case), the Taranis case and the **imaging dates** of the dosimetry and reference images when available. It has the same tables as the module: parameters, segment doses (segment, category, dose, volume, mass, activity), D values, V values and custom DVH metrics, followed by the QC notes. The PDF is written with Qt (part of Slicer, no extra library); the button only appears when the Slicer build supports it. The Taranis Report step offers both formats too. **Export Table (TSV)** saves the segment doses of the last calculation (segment, category, dose, volume, mass, activity) with their D and V values side by side, one line per segment, as a tab-separated file for spreadsheets or statistics (UTF-8, decimal point).
 
 At the end of the report, **screenshots of all six views** (both 3D views, the DVH and the three axial views) are added as separate captioned images. They are taken when the report is saved, so they show the views as you left them.
 
@@ -278,7 +297,7 @@ Models, isodose surfaces and DVH nodes are stored in the Data module folders *Ta
    - **Start position**: *Align centres*, *Keep current position*, or **Search head-feet position** – for scans of different length (e.g. an abdominal SPECT/CT and a chest-abdomen-pelvis CT): after aligning the centres, head-feet offsets over ±20 cm (then ±3 cm left-right / anterior-posterior) are compared on 8 mm images and the best is the start. With an existing transform the search is made around it.
    - **Classic (BRAINSFit)**: the previous single-resolution engine, run in the background; kept for comparison.
    - Method: Rigid or Affine (affine starts from the rigid result). Deformable B-spline registration was removed: far too slow and memory-hungry – over 10 GB even at 0.2 % sampling.
-4. Check the 4 × 2 fusion layout, then **Harden transform** (or Undo / fine-tune).
+4. Check the 4 × 2 fusion layout, then **Harden transform** (or Undo).
 5. **◀ Previous**, **Registration overview** and **Next ▶** return to the Taranis workflow (Data step, the case's registrations, Segmentation step); *Next* asks for confirmation if the transform is not hardened yet.
 
 **SPECT or PET only → reference (no CT of its own)** – functional-only
@@ -289,6 +308,16 @@ Models, isodose surfaces and DVH nodes are stored in the Data module folders *Ta
    - **By hand**: move/rotate handles in the views, or the Transforms module sliders.
 3. Optional **Refine rigidly inside the liver**: mutual-information rigid registration restricted to the liver segment grown by a margin (default 20 mm), starting from the current alignment, with the same engine choice and final resolution as above (the multi-resolution engine keeps the result only if it improves the match inside the liver). If it moves the liver region by more than 20 mm or 10° you are warned. Affine and deformable registration are not offered on this path.
 4. The 3 × 2 layout shows reference, SPECT/PET alone and SPECT/PET on reference (axial and coronal). Harden or undo as above. The workflow marks the step as functional-only (warning: verify visually).
+
+**Motion correction** (PET or SPECT acquired with its own CT): nothing needs registering, so the Registration step shows *Done*; the optional *Motion correction* button opens EasyReg with move/rotate handles to correct patient motion between the CT and the PET/SPECT.
+
+EasyReg's settings sit in a three-column panel below the views (region and alignment | automatic settings | *Register*, *Register / correct manually* and the Transforms module). Leaving EasyReg with a transform that is not hardened shows a warning.
+
+### 📌 Radionuclide Decay Calc
+**Purpose**: decay a calibrated activity and plan what to draw from a vial, without leaving Slicer.
+- **Decay**: radionuclide (half-lives from NNDC NuDat 3 / DDEP), calibrated activity, calibration date and time and current date and time, **each with its own time zone** (e.g. a vial calibrated in another country). Shows the elapsed time and the activity now; *now* can follow the clock.
+- **Draw volume**: vial activity and volume → the volume to draw for a wanted activity, and the concentration.
+- Units µCi, mCi, Ci, kBq, MBq and GBq; changing the unit converts the value. The math (`DecayCalcLib/decaymath.py`) is plain Python and tested outside Slicer.
 
 ---
 

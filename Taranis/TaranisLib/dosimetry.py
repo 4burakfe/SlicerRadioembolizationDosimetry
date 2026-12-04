@@ -2564,6 +2564,27 @@ class DosimetryWidgetBase(ScriptedLoadableModuleWidget):
                     combined.setItem(row, column + 1, item)
         combined.resizeColumnsToContents()
         combined.setColumnWidth(0, 14)
+        self._fitResultsTable()
+
+    def _fitResultsTable(self):
+        """The results table is as tall as its rows (no inner vertical scrolling): it grows downward with its
+        content and the panel below the views scrolls instead."""
+        table = getattr(self, "resultsTable", None)
+        if table is None:
+            return
+        try:
+            table.setVerticalScrollBarPolicy(qt.Qt.ScrollBarAlwaysOff)
+            table.resizeRowsToContents()
+            height = table.horizontalHeader().sizeHint.height()
+            rows = table.rowCount
+            height += (sum(table.rowHeight(row) for row in range(rows)) if rows
+                       else table.verticalHeader().defaultSectionSize)
+            height += table.horizontalScrollBar().sizeHint.height()   # room for sideways scrolling of wide tables
+            height += 2 * table.frameWidth + 2
+            table.setMinimumHeight(height)
+            table.setMaximumHeight(height)
+        except Exception as e:
+            logging.debug(f"Could not fit the results table: {e}")
 
     def onCustomMetricChanged(self, index):
         if index == 0:  # D: x is a volume percentage

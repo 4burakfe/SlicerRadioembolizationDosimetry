@@ -513,7 +513,7 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
         self.resultsTable.setToolTip("Dose, volume, mass and activity of each segment; D values (Gy): minimum dose "
                                      "to the hottest x % of the volume; V values (%): percentage of the volume "
                                      "receiving at least x Gy.")
-        resultsLayout.addWidget(self.resultsTable, 1)
+        resultsLayout.addWidget(self.resultsTable)   # as tall as its rows (fitted after each calculation)
         self.resultNoteLabel = qt.QLabel()
         self.resultNoteLabel.setWordWrap(True)
         resultsLayout.addWidget(self.resultNoteLabel)
@@ -527,6 +527,7 @@ class RadioembolizationDosimetryAbsoluteWidget(DosimetryWidgetBase):
             table.setParent(resultsBox)
             table.hide()
         self._addReportButtons(resultsLayout)
+        resultsLayout.addStretch(1)   # table, note and buttons stay at the top of the column
 
         # ---- Custom DVH metrics ----
         self.customCollapsibleButton = ctk.ctkCollapsibleButton()

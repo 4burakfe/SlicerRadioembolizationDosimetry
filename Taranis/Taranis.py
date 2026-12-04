@@ -504,6 +504,8 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         onSegmentation = entered and self._step == W.STEP_SEGMENTATION
         self._setEditorActive(onSegmentation)
         self._showSegmentationDock(onSegmentation and self.controller.isActive)
+        if onSegmentation and getattr(self, "_editorHeightTimer", None) is not None:
+            self._editorHeightTimer.start()   # natural height of the Segment Editor (active effect's options)
         self._fitStack()
         # the segmentation layout (fusion, reference + segments, 3D) is also used to check the LSF segments
         active = entered and self._step in (W.STEP_SEGMENTATION, W.STEP_LSF) and self.controller.isActive
@@ -1641,6 +1643,13 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         editorLayout.addWidget(self.segmentEditorWidget)
         layout.addWidget(editorBox)
         self.editorBox = editorBox
+        # the editor keeps its natural height when an effect shows its options (e.g. Margin): the module panel
+        # scrolls instead of squeezing the options
+        self._editorHeightTimer = qt.QTimer()
+        self._editorHeightTimer.setSingleShot(True)
+        self._editorHeightTimer.setInterval(80)
+        self._editorHeightTimer.connect("timeout()", self._fitEditorHeight)
+        self._lastEditorEffect = None
         self._editorShortcuts = False
 
         # -- Editing options (in place of the editor's masking section), last on the page --
@@ -2209,6 +2218,15 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         allow = slicer.vtkMRMLSegmentEditorNode.OverwriteNone
         if node.GetOverwriteMode() != allow:
             node.SetOverwriteMode(allow)
+        try:
+            effect = node.GetActiveEffectName() if hasattr(node, "GetActiveEffectName") else ""
+        except Exception:
+            effect = ""
+        timer = getattr(self, "_editorHeightTimer", None)
+        if timer is not None and effect != self._lastEditorEffect:   # another effect: fit once its options exist
+            self._lastEditorEffect = effect
+            timer.start()
+            qt.QTimer.singleShot(400, self._fitEditorHeight)
         self._isolateForFillBetweenSlices(node)
         try:
             self._refreshEditingOptions(node)
@@ -2392,6 +2410,20 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if segment.segmentID == selected:
                 self.segmentsTable.selectRow(row)
         self._fitSegmentsTable()
+
+    def _fitEditorHeight(self):
+        """Natural height of the embedded Segment Editor (segment list + effect buttons + the options of the active
+        effect) as its minimum height, so nothing in it is squeezed; the module panel scrolls instead."""
+        editor = getattr(self, "segmentEditorWidget", None)
+        if editor is None:
+            return
+        try:
+            editor.setMinimumHeight(0)
+            height = max(editor.sizeHint.height(), editor.minimumSizeHint.height())
+            editor.setMinimumHeight(height)
+            self._fitStack()
+        except Exception as e:
+            logging.debug(f"Taranis: Segment Editor height: {e}")
 
     def _fitSegmentsTable(self):
         """The segment table is as tall as its rows (no inner scrolling; the module panel scrolls instead)."""
