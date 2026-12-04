@@ -57,7 +57,13 @@ SAVED_VIEWS_ATTRIBUTE = "Taranis.SavedViewNodeIDs"         # on the main display
 SAVED_FILL_ATTRIBUTE = "Taranis.SavedFillOpacity"          # idem: 2D fill opacity before the layout
 FILL_OPACITY_2D = 0.2                                      # segment fill in the reference slice views
 SAVED_SEGMENT_FILL_ATTRIBUTE = "Taranis.SavedSegmentFill"  # {segmentID: 2D fill opacity} changed by the layout
+SAVED_THICKNESS_ATTRIBUTE = "Taranis.SavedOutlineThickness"  # outline thickness before the layout
+AUTOCOMPLETE_FILL_ATTRIBUTE = "Taranis.AutoCompleteFill"  # fill raised while Fill between slices / Grow from seeds
+AUTOCOMPLETE_MIN_FILL = 0.5                                # overall 2D fill while an auto-complete effect is active
 OUTLINE_ONLY_ROLES = (W.SEGMENT_LIVER,)                    # outline only (no fill) in the reference slice views
+DEFAULT_OUTLINE_THICKNESS = 2                              # px, segment outlines in the slice views of the layout
+# Segment display of the Segmentation step (Display tab; the hub restores the user's choice from the settings)
+SEGMENT_DISPLAY = {"fill": FILL_OPACITY_2D, "thickness": DEFAULT_OUTLINE_THICKNESS, "liverOutlineOnly": True}
 # Wireframe opacity per role, as in the dosimetry modules (dense meshes: low opacity)
 SEGMENT_3D_OPACITY = {W.SEGMENT_LIVER: 0.03, W.SEGMENT_PERFUSED: 0.05, W.SEGMENT_TUMOR: 0.10, W.SEGMENT_VIABLE: 0.10,
                       W.SEGMENT_LUNGS: 0.03, W.SEGMENT_OTHER: 0.05, "": 0.05}
@@ -555,7 +561,13 @@ def showSegmentation(segmentationNode, nodes=None):
         displayNode.SetAttribute(SAVED_VIEWS_ATTRIBUTE, json.dumps(_viewIDs(displayNode)))
     if not displayNode.GetAttribute(SAVED_FILL_ATTRIBUTE):
         displayNode.SetAttribute(SAVED_FILL_ATTRIBUTE, repr(displayNode.GetOpacity2DFill()))
-    displayNode.SetOpacity2DFill(FILL_OPACITY_2D)
+    if not displayNode.GetAttribute(SAVED_THICKNESS_ATTRIBUTE):
+        displayNode.SetAttribute(SAVED_THICKNESS_ATTRIBUTE, str(displayNode.GetSliceIntersectionThickness()))
+    if not displayNode.GetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE):   # not while Fill between slices raised it
+        displayNode.SetOpacity2DFill(SEGMENT_DISPLAY["fill"])
+    displayNode.SetVisibility2DFill(True)
+    displayNode.SetVisibility2DOutline(True)
+    displayNode.SetSliceIntersectionThickness(int(SEGMENT_DISPLAY["thickness"]))
     referenceViews = [nodes[key].GetID() for key in ("axialReference", "coronalReference") if nodes.get(key)]
     if referenceViews:
         displayNode.SetViewNodeIDs(referenceViews)
@@ -597,21 +609,93 @@ def resetThreeDView(viewNode, rotate=True):
             return
 
 
+def setSegmentDisplay(segmentationNode, fill=None, thickness=None, liverOutlineOnly=None, roles=None):
+    """Display tab of the Segmentation step: 2D fill opacity of the segments, outline thickness (px; the fused
+    views follow) and whether the whole liver is drawn as outline only. Applied at once while the layout shows
+    segmentationNode, otherwise when it is shown next. roles: {segmentID: role}, needed for the liver option."""
+    if fill is not None:
+        SEGMENT_DISPLAY["fill"] = max(0.0, min(1.0, float(fill)))
+    if thickness is not None:
+        SEGMENT_DISPLAY["thickness"] = max(1, int(thickness))
+    if liverOutlineOnly is not None:
+        SEGMENT_DISPLAY["liverOutlineOnly"] = bool(liverOutlineOnly)
+    if segmentationNode is None or segmentationNode.GetScene() is None:
+        return
+    displayNode = _mainDisplayNode(segmentationNode)
+    if displayNode is None or not displayNode.GetAttribute(SAVED_VIEWS_ATTRIBUTE):
+        return   # the layout does not show this segmentation
+    if not displayNode.GetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE):
+        displayNode.SetOpacity2DFill(SEGMENT_DISPLAY["fill"])
+    displayNode.SetSliceIntersectionThickness(int(SEGMENT_DISPLAY["thickness"]))
+    if roles is not None:
+        styleSegmentation2D(segmentationNode, roles)
+
+
+def protectFillForAutoComplete(segmentationNode, segmentIDs):
+    """Fill between slices and Grow from seeds show their result as a filled preview and work on what is drawn:
+    with the fill at (or near) 0 the result is invisible and the effect looks broken. While such an effect is
+    active the overall fill is raised to AUTOCOMPLETE_MIN_FILL and the given segments (the selected one) get their
+    fill back; restoreFillAfterAutoComplete puts the user's display back. Display only."""
+    displayNode = _mainDisplayNode(segmentationNode) if segmentationNode is not None else None
+    if displayNode is None:
+        return
+    try:
+        state = json.loads(displayNode.GetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE) or "null")
+    except ValueError:
+        state = None
+    if state is None:
+        state = {"overall": displayNode.GetOpacity2DFill(), "visibility": bool(displayNode.GetVisibility2DFill()),
+                 "segments": {}}
+    wasModifying = displayNode.StartModify()
+    if displayNode.GetOpacity2DFill() < AUTOCOMPLETE_MIN_FILL:
+        displayNode.SetOpacity2DFill(AUTOCOMPLETE_MIN_FILL)
+    displayNode.SetVisibility2DFill(True)
+    for segmentID in segmentIDs:
+        if segmentID and segmentID not in state["segments"]:
+            opacity = displayNode.GetSegmentOpacity2DFill(segmentID)
+            state["segments"][segmentID] = opacity
+            if opacity < 1.0:
+                displayNode.SetSegmentOpacity2DFill(segmentID, 1.0)
+    displayNode.SetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE, json.dumps(state))
+    displayNode.EndModify(wasModifying)
+
+
+def restoreFillAfterAutoComplete(segmentationNode):
+    displayNode = _mainDisplayNode(segmentationNode) if (segmentationNode is not None
+                                                         and segmentationNode.GetScene() is not None) else None
+    if displayNode is None or not displayNode.GetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE):
+        return
+    try:
+        state = json.loads(displayNode.GetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE))
+    except ValueError:
+        state = None
+    wasModifying = displayNode.StartModify()
+    displayNode.RemoveAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE)
+    if state:
+        displayNode.SetOpacity2DFill(float(state.get("overall", SEGMENT_DISPLAY["fill"])))
+        displayNode.SetVisibility2DFill(bool(state.get("visibility", True)))
+        segmentation = segmentationNode.GetSegmentation()
+        for segmentID, opacity in state.get("segments", {}).items():
+            if segmentation.GetSegment(segmentID) is not None:
+                displayNode.SetSegmentOpacity2DFill(segmentID, float(opacity))
+    displayNode.EndModify(wasModifying)
+
+
 def styleSegmentation2D(segmentationNode, roles):
     """Whole liver as outline only (2D fill opacity 0) in the reference slice views; the other segments keep the
     layout's fill. roles: {segmentID: role}. Display only: the Segment Editor effects (Fill between slices, Logical
     operators, masking) use the segment visibility and the label maps, not the fill opacity. The previous opacities
     are restored by leaveLayout (and when a segment is no longer the whole liver)."""
     displayNode = _mainDisplayNode(segmentationNode)
-    if displayNode is None:
-        return
+    if displayNode is None or displayNode.GetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE):
+        return   # an auto-complete effect is active: its fill stays until the effect is left
     try:
         saved = json.loads(displayNode.GetAttribute(SAVED_SEGMENT_FILL_ATTRIBUTE) or "{}")
     except ValueError:
         saved = {}
     changed = False
     for segmentID, role in roles.items():
-        if role in OUTLINE_ONLY_ROLES:
+        if role in OUTLINE_ONLY_ROLES and SEGMENT_DISPLAY["liverOutlineOnly"]:
             if segmentID not in saved:
                 saved[segmentID] = displayNode.GetSegmentOpacity2DFill(segmentID)
                 changed = True
@@ -648,9 +732,15 @@ def leaveLayout(segmentationNode):
             displayNode.SetViewNodeIDs(json.loads(saved or "[]"))
             displayNode.RemoveAttribute(SAVED_VIEWS_ATTRIBUTE)
         savedFill = displayNode.GetAttribute(SAVED_FILL_ATTRIBUTE) if displayNode is not None else None
+        if displayNode is not None and displayNode.GetAttribute(AUTOCOMPLETE_FILL_ATTRIBUTE):
+            restoreFillAfterAutoComplete(segmentationNode)
         if savedFill:
             displayNode.SetOpacity2DFill(float(savedFill))
             displayNode.RemoveAttribute(SAVED_FILL_ATTRIBUTE)
+        savedThickness = displayNode.GetAttribute(SAVED_THICKNESS_ATTRIBUTE) if displayNode is not None else None
+        if savedThickness:
+            displayNode.SetSliceIntersectionThickness(int(float(savedThickness)))
+            displayNode.RemoveAttribute(SAVED_THICKNESS_ATTRIBUTE)
         if displayNode is not None and displayNode.GetAttribute(SAVED_SEGMENT_FILL_ATTRIBUTE):
             _restoreSegmentFill(displayNode)
         extra = segmentation3DDisplayNode(segmentationNode, create=False)

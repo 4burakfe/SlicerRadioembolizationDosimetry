@@ -49,6 +49,10 @@ PLANNING_MODULE = "CBCTPlanning"
 SAMPLE_DATA = [("RadioembolizationDosimetry2", "CT + Tc-99m MAA SPECT (patient-relative)"),
                ("RadioembolizationDosimetry1", "MRI + Y-90 PET (absolute)")]
 SETTING_TOTALSEG_QUALITY = "Taranis/TotalSegmentatorQuality"
+SETTING_SEGMENT_FILL = "Taranis/SegmentationFillOpacity"          # Segmentation step, Display tab
+SETTING_SEGMENT_OUTLINE = "Taranis/SegmentationOutlineThickness"
+SETTING_LIVER_OUTLINE_ONLY = "Taranis/SegmentationLiverOutlineOnly"
+AUTO_COMPLETE_EFFECTS = ("Fill between slices", "Grow from seeds")   # filled preview: fill raised while active
 DOCK_FONT_SCALE = 0.85   # text of the bottom panel relative to the application font
 DOCK_HEIGHT = 250   # px, first height of the bottom panel of the Segmentation step
 SETTING_PERFUSED_PERCENT = "Taranis/PerfusedUptakePercentOfMax"   # new key: default changed from 15 to 5 %
@@ -1885,9 +1889,11 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.aiRunButton = qt.QPushButton("Run")
         self.aiRunButton.setStyleSheet("font-weight: bold;")
         self.aiRunButton.connect("clicked()", lambda: self.onRunAi(self._aiKey()))
-        grid.addWidget(self.aiDownloadButton, 2, 2)
-        grid.addWidget(self.aiRoiButton, 3, 2)
-        grid.addWidget(self.aiRunButton, 4, 2)
+        # Download / ROI / Run side by side below the model and quality (no extra column: the selectors keep the full width)
+        actionRow = qt.QHBoxLayout()
+        for button in (self.aiDownloadButton, self.aiRoiButton, self.aiRunButton):
+            actionRow.addWidget(button, 1)
+        grid.addLayout(actionRow, 4, 1)   # below the quality (row 3)
         layout.addLayout(grid)
         self.aiRoiLabel = styledLabel("", wordWrap=False)
         self.aiRoiLabel.setTextFormat(qt.Qt.RichText)
@@ -1900,7 +1906,7 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._fillAiModels()
         self.aiCpuCheck = qt.QCheckBox("Run on the CPU")
         self.aiCpuCheck.setToolTip("Slower; use when the GPU memory is too small.")
-        grid.addWidget(self.aiCpuCheck, 4, 1)
+        grid.addWidget(self.aiCpuCheck, 5, 1)
         self.aiQualityLabel = qt.QLabel("Quality:")
         self.aiQualityCombo = qt.QComboBox()
         savedQuality = settingText(SETTING_TOTALSEG_QUALITY, ai.TOTALSEG_QUALITY_FULL)
@@ -2030,6 +2036,37 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.fusionOpacitySlider.setToolTip("Opacity of the SPECT/PET over the anatomy in the fused views")
         self.fusionOpacitySlider.connect("valueChanged(double)", V.setFusionOpacity)
         form.addRow("Fusion:", self.fusionOpacitySlider)
+        # segment display in the slice views (display only: the Segment Editor works on the label maps)
+        V.SEGMENT_DISPLAY.update(fill=settingFloat(SETTING_SEGMENT_FILL, V.FILL_OPACITY_2D),
+                                 thickness=int(settingFloat(SETTING_SEGMENT_OUTLINE, V.DEFAULT_OUTLINE_THICKNESS)),
+                                 liverOutlineOnly=settingBool(SETTING_LIVER_OUTLINE_ONLY, True))
+        self.segmentFillSlider = ctk.ctkSliderWidget()
+        self.segmentFillSlider.minimum = 0.0
+        self.segmentFillSlider.maximum = 1.0
+        self.segmentFillSlider.singleStep = 0.05
+        self.segmentFillSlider.decimals = 2
+        self.segmentFillSlider.value = V.SEGMENT_DISPLAY["fill"]
+        self.segmentFillSlider.setToolTip("Fill (infill) opacity of the segments in the reference slice views; 0 = "
+                                          "outlines only. Fill between slices and Grow from seeds raise it while "
+                                          "they are active, so their result stays visible.")
+        self.segmentFillSlider.connect("valueChanged(double)", self.onSegmentDisplayChanged)
+        form.addRow("Segment fill:", self.segmentFillSlider)
+        outlineRow = qt.QHBoxLayout()
+        self.segmentOutlineSpinBox = qt.QSpinBox()
+        self.segmentOutlineSpinBox.setRange(1, 10)
+        self.segmentOutlineSpinBox.setSuffix(" px")
+        self.segmentOutlineSpinBox.value = V.SEGMENT_DISPLAY["thickness"]
+        self.segmentOutlineSpinBox.setToolTip("Thickness of the segment outlines in the slice views (fused views "
+                                              "too).")
+        self.segmentOutlineSpinBox.connect("valueChanged(int)", self.onSegmentDisplayChanged)
+        self.liverOutlineOnlyCheckBox = qt.QCheckBox("Whole liver: outline only")
+        self.liverOutlineOnlyCheckBox.checked = V.SEGMENT_DISPLAY["liverOutlineOnly"]
+        self.liverOutlineOnlyCheckBox.setToolTip("Draw the whole liver without fill, so the segments inside it stay "
+                                                 "readable.")
+        self.liverOutlineOnlyCheckBox.connect("toggled(bool)", self.onSegmentDisplayChanged)
+        outlineRow.addWidget(self.segmentOutlineSpinBox)
+        outlineRow.addWidget(self.liverOutlineOnlyCheckBox, 1)
+        form.addRow("Outline:", outlineRow)
         monitorRow = qt.QHBoxLayout()
         self.segSingleMonitorButton = qt.QPushButton("Single monitor")
         self.segSingleMonitorButton.setToolTip("All views in the main window: 2 x 2 slice views and the 3D view.")
@@ -2042,6 +2079,22 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             monitorRow.addWidget(button)
         form.addRow("Layout:", monitorRow)
         layout.addLayout(form)
+
+    def onSegmentDisplayChanged(self, *args):
+        fill, thickness = self.segmentFillSlider.value, self.segmentOutlineSpinBox.value
+        liverOutlineOnly = self.liverOutlineOnlyCheckBox.checked
+        setSetting(SETTING_SEGMENT_FILL, f"{fill:g}")
+        setSetting(SETTING_SEGMENT_OUTLINE, str(thickness))
+        setSetting(SETTING_LIVER_OUTLINE_ONLY, "true" if liverOutlineOnly else "false")
+        segmentationNode = self.controller.case.roleNode(R.ROLE_SEGMENTATION) if self.controller.isActive else None
+        roles = None
+        snapshot = self.controller.snapshot if self.controller.isActive else None
+        if snapshot is not None:
+            roles = {segment.segmentID: segment.role for segment in snapshot.segments if not segment.candidate}
+        try:
+            V.setSegmentDisplay(segmentationNode, fill, thickness, liverOutlineOnly, roles)
+        except Exception as e:
+            logging.warning(f"Taranis: could not change the segment display: {e}")
 
     # -- Segment Editor (embedded) --
 
@@ -2164,6 +2217,21 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     FILL_BETWEEN_SLICES = "Fill between slices"
 
+    def _protectAutoCompleteFill(self, editorNode, active):
+        """Fill between slices / Grow from seeds: their preview and result are drawn filled. With a low fill (or the
+        whole liver drawn as outline only) they look broken, so while one of them is active the fill is raised for
+        the selected segment; the user's display comes back when another effect (or none) is selected."""
+        segmentationNode = editorNode.GetSegmentationNode()
+        previous = getattr(self, "_autoCompleteFillNode", None)
+        if active in AUTO_COMPLETE_EFFECTS and segmentationNode is not None:
+            if previous is not None and previous is not segmentationNode:
+                V.restoreFillAfterAutoComplete(previous)
+            V.protectFillForAutoComplete(segmentationNode, [editorNode.GetSelectedSegmentID()])
+            self._autoCompleteFillNode = segmentationNode
+        elif previous is not None:
+            self._autoCompleteFillNode = None
+            V.restoreFillAfterAutoComplete(previous)
+
     def _isolateForFillBetweenSlices(self, editorNode):
         """Slicer's Fill between slices interpolates all visible segments together in one label image, so
         overlapping segments (a tumour inside the whole liver) cannot be filled: the effect initialises but does
@@ -2173,6 +2241,10 @@ class TaranisWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             active = editorNode.GetActiveEffectName() if hasattr(editorNode, "GetActiveEffectName") else ""
         except Exception:
             active = ""
+        try:
+            self._protectAutoCompleteFill(editorNode, active)
+        except Exception as e:
+            logging.warning(f"Taranis: could not keep the fill visible for {active}: {e}")
         if active != self.FILL_BETWEEN_SLICES:
             self._restoreFillIsolation()
             return
